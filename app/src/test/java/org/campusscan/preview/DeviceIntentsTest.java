@@ -5,6 +5,32 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 
 public class DeviceIntentsTest {
+    private static final String ALIPAY_SCAN_ROUTE =
+        "alipays://platformapi/startapp?appId=10000007&actionType=route&qrcode=";
+
+    @Test public void buildsAlipayRouteForVendingMachineQr() {
+        assertEquals(ALIPAY_SCAN_ROUTE + "https%3A%2F%2Fljlapp.cofco.com%2Fstore%2F%23%2Fbox%2FZS82926091033H%2F1",
+            DeviceIntents.alipayScanRouteUri("https://ljlapp.cofco.com/store/#/box/ZS82926091033H/1"));
+    }
+
+    @Test public void buildsAlipayRouteForPaymentQr() {
+        assertEquals(ALIPAY_SCAN_ROUTE + "https%3A%2F%2Fqr.alipay.com%2Ffkx123456",
+            DeviceIntents.alipayScanRouteUri("https://qr.alipay.com/fkx123456"));
+    }
+
+    @Test public void encodesSpacesAndReservedCharactersInsideTrimmedQr() {
+        assertEquals(ALIPAY_SCAN_ROUTE + "%E6%B5%8B%20%2B%26qrcode%3Dvalue",
+            DeviceIntents.alipayScanRouteUri("  测 +&qrcode=value  "));
+    }
+
+    @Test public void enforcesAlipayQrLengthAndRejectsBlankInput() {
+        String maxLength = "x".repeat(2048);
+        assertEquals(ALIPAY_SCAN_ROUTE + maxLength, DeviceIntents.alipayScanRouteUri(maxLength));
+        for (String raw : new String[]{null, "", " \t\n ", maxLength + "x", maxLength + " "}) {
+            assertThrows(IllegalArgumentException.class, () -> DeviceIntents.alipayScanRouteUri(raw));
+        }
+    }
+
     @Test public void acceptsOnlyExactSupportedRoutesAndIdLengths() {
         DeviceIntents.validateUjingLanding("ujing://washer/program.js?type=1&deviceId=abCD12_-");
         DeviceIntents.validateUjingLanding("ujing://washer/program.js?type=2&deviceId=" + "D".repeat(64));

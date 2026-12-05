@@ -33,6 +33,7 @@ import com.google.mlkit.vision.common.InputImage;
 import java.util.List;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 public final class MainActivity extends ComponentActivity {
     private static final int BG=0xFF080B12, SURFACE=0xF2141923, ACCENT=0xFF86C8FF, MUTED=0xFF929DAF;
@@ -55,7 +56,7 @@ public final class MainActivity extends ComponentActivity {
     private String returnNotice;
     private UjingAuthStore ujingAuth;
     private TextView ujingChip;
-    private AlertDialog ujingDialog;
+    private AlertDialog ujingDialog, otherQrDialog;
     private UjingLoginForm ujingForm;
     private boolean captchaInFlight;
     private long captchaReadyAt;
@@ -137,7 +138,7 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout card=new LinearLayout(this);card.setOrientation(LinearLayout.VERTICAL);card.setGravity(Gravity.CENTER_HORIZONTAL);
         card.setPadding(dp(18),dp(20),dp(18),dp(16));card.setBackground(shape(SURFACE,26,0xFF2B3445));
         LinearLayout.LayoutParams cardParams=new LinearLayout.LayoutParams(-1,-2);cardParams.setMargins(dp(20),dp(8),dp(20),0);safe.addView(card,cardParams);
-        status=text("对准二维码，识别后自动跳转",14,0xFFF1F5FB);status.setGravity(Gravity.CENTER);card.addView(status,new LinearLayout.LayoutParams(-1,-2));
+        status=text("对准二维码开始识别",14,0xFFF1F5FB);status.setGravity(Gravity.CENTER);card.addView(status,new LinearLayout.LayoutParams(-1,-2));
         LinearLayout providers=new LinearLayout(this);providers.setGravity(Gravity.CENTER);LinearLayout.LayoutParams pp=new LinearLayout.LayoutParams(-1,-2);pp.setMargins(0,dp(14),0,dp(19));card.addView(providers,pp);
         for(String name:new String[]{"胖乖生活","智慧笑联","U净"}){
             TextView chip=text(name,11,0xFFADB9CC);chip.setPadding(dp(11),dp(5),dp(11),dp(5));chip.setBackground(shape(0xFF1C2330,10,0));
@@ -187,7 +188,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void showUjingLogin() {
-        if (paused) return;
+        if (paused || otherQrDialog != null) return;
         paused = true;
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
@@ -417,7 +418,7 @@ public final class MainActivity extends ComponentActivity {
                 cameraButton.setVisibility(View.GONE);
                 boolean flash=camera.getCameraInfo().hasFlashUnit();torchButton.setEnabled(flash);torchButton.setAlpha(flash?1f:.45f);
                 if(!flash)torchButton.setContentDescription("手电筒，当前设备不支持闪光灯");
-                focusHint.setText("自动对焦 · 轻点画面调整");status.setText("对准二维码，识别后自动跳转");
+                focusHint.setText("自动对焦 · 轻点画面调整");status.setText("对准二维码开始识别");
             }catch(Exception ex){camera=null;status.setText("相机暂不可用，可以从相册识别");cameraButton.setVisibility(View.VISIBLE);cameraButton.setText("重试开启相机");}
             finally{starting=false;}
         },getMainExecutor());
@@ -466,9 +467,94 @@ public final class MainActivity extends ComponentActivity {
             .addOnFailureListener(ex->{if(!isDestroyed()){paused=false;status.setText("图片识别失败，请换一张照片");}});
     }
     private static String firstCode(List<Barcode> codes){for(Barcode code:codes)if(code.getRawValue()!=null)return code.getRawValue();return null;}
-    private void handleCode(String raw){
-        if(isDestroyed())return;gate.block(raw);paused=true;recovery.setVisibility(View.GONE);recoveryCode=null;recoveryRaw=null;
-        try{openDevice(DeviceCode.parse(raw),raw);}catch(IllegalArgumentException ex){paused=false;status.setText(ex.getMessage());}
+    private void handleCode(String raw) {
+        if (isDestroyed() || isFinishing()) return;
+        gate.block(raw);
+        paused = true;
+        recovery.setVisibility(View.GONE);
+        recoveryCode = null;
+        recoveryRaw = null;
+        DeviceCode code;
+        try {
+            code = DeviceCode.parse(raw);
+        } catch (IllegalArgumentException ex) {
+            String trimmed = raw == null ? "" : raw.trim();
+            if (trimmed.isEmpty() || trimmed.length() > 2048) {
+                paused = false;
+                status.setText(ex.getMessage());
+            } else {
+                showOtherQrChooser(trimmed);
+            }
+            return;
+        }
+        openDevice(code, raw);
+    }
+
+    private void showOtherQrChooser(String raw) {
+        if (otherQrDialog != null) otherQrDialog.dismiss();
+        paused = true;
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(20), dp(20), dp(14));
+        content.setFocusableInTouchMode(true);
+        TextView title = text("选择识别方式", 20, Color.WHITE);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        content.addView(title);
+        addDialogText(content, briefMessage(raw.replaceAll("\\p{Cf}+", ""), 100), ACCENT);
+        addDialogText(content, "微信识别将打开微信扫一扫；支付宝识别将直接交给支付宝打开。", MUTED);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
+        AlertDialog dialog = new AlertDialog.Builder(this).setView(scroll).create();
+        otherQrDialog = dialog;
+
+        LinearLayout actions = new LinearLayout(this);
+        content.addView(actions);
+        Button wechat = button("微信识别", false, 0);
+        Button alipay = button("支付宝识别", true, 0);
+        addAction(actions, wechat);
+        addAction(actions, alipay);
+        wechat.setOnClickListener(v -> openOtherQrTarget(dialog,
+            () -> DeviceIntents.forWeChatScanner(getPackageManager()),
+            "正在打开微信扫一扫…", "未能打开微信，请检查安装状态"));
+        alipay.setOnClickListener(v -> openOtherQrTarget(dialog,
+            () -> DeviceIntents.forAlipayQrRoute(raw),
+            "正在打开支付宝…", "未能打开支付宝，请检查安装状态"));
+
+        LinearLayout cancelRow = new LinearLayout(this);
+        content.addView(cancelRow);
+        Button cancel = button("取消", false, 0);
+        addAction(cancelRow, cancel);
+        cancel.setOnClickListener(v -> dialog.dismiss());
+
+        dialog.setOnDismissListener(ignored -> {
+            if (otherQrDialog != dialog) return;
+            otherQrDialog = null;
+            if (!returningFromTarget) {
+                paused = false;
+                status.setText("移开二维码后，可继续扫描");
+            }
+        });
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window != null) window.setBackgroundDrawable(shape(SURFACE, 22, ACCENT));
+        content.requestFocus();
+    }
+
+    private void openOtherQrTarget(AlertDialog dialog, Supplier<Intent> target, String opening, String failure) {
+        if (otherQrDialog != dialog || returningFromTarget) return;
+        returningFromTarget = true;
+        status.setText(opening);
+        try {
+            startActivity(target.get());
+        } catch (ActivityNotFoundException | SecurityException | IllegalArgumentException ignored) {
+            returningFromTarget = false;
+            // Keep the launch error visible when the dialog's dismissal callback runs.
+            otherQrDialog = null;
+            paused = false;
+            status.setText(failure);
+        }
+        dialog.dismiss();
     }
     private void openDevice(DeviceCode code, String raw){
         recoveryCode=code;recoveryRaw=raw;recovery.setVisibility(View.GONE);paused=true;
@@ -493,7 +579,7 @@ public final class MainActivity extends ComponentActivity {
             returningFromTarget = false;
             returnNotice = null;
             recovery.setVisibility(View.GONE);
-            String brief = briefUjingMessage(result.message(), 48);
+            String brief = briefMessage(result.message(), 48);
             status.setText(brief.isEmpty() ? "该设备暂不可使用" : brief);
             return;
         }
@@ -521,7 +607,7 @@ public final class MainActivity extends ComponentActivity {
         if (result.outcome() == UjingResolveResult.Outcome.AUTH_EXPIRED) {
             returnNotice = "U净登录已失效，已打开原 App 扫一扫";
         } else {
-            String brief = briefUjingMessage(fallbackReason, 40);
+            String brief = briefMessage(fallbackReason, 40);
             returnNotice = brief.isEmpty() ? "未能直达，已打开 U净扫一扫"
                 : "未能直达（" + brief + "），已打开 U净扫一扫";
         }
@@ -529,7 +615,7 @@ public final class MainActivity extends ComponentActivity {
         openScannerRoute(code);
     }
 
-    private static String briefUjingMessage(String message, int maxCodePoints) {
+    private static String briefMessage(String message, int maxCodePoints) {
         String brief = message == null ? "" : message.replaceAll("[\\p{Cntrl}\\p{Z}]+", " ").trim();
         if (brief.codePointCount(0, brief.length()) > maxCodePoints) {
             return brief.substring(0, brief.offsetByCodePoints(0, maxCodePoints - 1)) + "…";
@@ -560,6 +646,7 @@ public final class MainActivity extends ComponentActivity {
     }
     @Override public void onSaveInstanceState(Bundle state){super.onSaveInstanceState(state);state.putBoolean("askedCamera",askedPermission);state.putLong("captchaReadyAt",captchaReadyAt);}
     @Override public void onDestroy(){
+        if (otherQrDialog != null) otherQrDialog.dismiss();
         if (ujingDialog != null) ujingDialog.dismiss();
         ujingExecutor.shutdownNow();
         if(provider!=null)provider.unbindAll();scanner.close();executor.shutdown();super.onDestroy();

@@ -8,6 +8,9 @@ import android.nfc.NdefMessage;
 import android.nfc.NdefRecord;
 import android.nfc.NfcAdapter;
 import android.os.Parcelable;
+import java.io.UnsupportedEncodingException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.regex.Pattern;
 
 /** Fixed external routes only; never use a component or app id supplied by a QR. */
@@ -31,6 +34,34 @@ public final class DeviceIntents {
         if (landingUrl == null || !UJING_LANDING.matcher(landingUrl).matches()) {
             throw new IllegalArgumentException("不支持的 U净页面链接");
         }
+    }
+
+    static String alipayScanRouteUri(String raw) {
+        if (raw == null || raw.length() > 2048 || raw.trim().isEmpty()) {
+            throw new IllegalArgumentException("二维码内容无法识别");
+        }
+        try {
+            String encoded = URLEncoder.encode(raw.trim(), StandardCharsets.UTF_8.name()).replace("+", "%20");
+            return "alipays://platformapi/startapp?appId=10000007&actionType=route&qrcode=" + encoded;
+        } catch (UnsupportedEncodingException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    public static Intent forAlipayQrRoute(String raw) {
+        return new Intent(Intent.ACTION_VIEW, Uri.parse(alipayScanRouteUri(raw)))
+            .setPackage("com.eg.android.AlipayGphone");
+    }
+
+    public static Intent forWeChatScanner(PackageManager packages) {
+        Intent launch = packages == null ? null : packages.getLaunchIntentForPackage("com.tencent.mm");
+        if (launch == null) {
+            launch = new Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+                .setComponent(new ComponentName("com.tencent.mm", "com.tencent.mm.ui.LauncherUI"));
+        }
+        return launch.putExtra("LauncherUI.From.Scaner.Shortcut", true)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
     }
 
     public static Intent forCode(DeviceCode code, PackageManager packages) {
