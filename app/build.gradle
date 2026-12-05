@@ -9,8 +9,8 @@ android {
         applicationId 'org.campusscan.preview'
         minSdk 31
         targetSdk 36
-        versionCode 7
-        versionName '1.0.1'
+        versionCode 8
+        versionName '1.0.2'
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     signingConfigs {
@@ -24,14 +24,38 @@ android {
         }
     }
     // Dedicated store preserves the installed app's certificate for in-place upgrades.
-    buildTypes { release { minifyEnabled false; debuggable false; signingConfig signingConfigs.releaseIdentity } }
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            debuggable false
+            signingConfig signingConfigs.releaseIdentity
+        }
+    }
+    androidResources {
+        localeFilters += ['zh', 'zh-rCN', 'en']
+    }
+    splits {
+        abi {
+            enable true
+            reset()
+            include 'arm64-v8a'
+            universalApk true
+        }
+    }
+    packaging {
+        resources {
+            excludes += ['DebugProbesKt.bin']
+        }
+    }
 }
 tasks.matching { it.name == 'validateSigningRelease' }.configureEach {
     doFirst { if (!mjSigningFile.exists()) throw new GradleException('mj scanner release signing properties are required in ~/.android/') }
 }
 dependencies {
     implementation 'androidx.activity:activity:1.13.0'
-    implementation 'androidx.core:core-ktx:1.19.0'
+    implementation 'androidx.core:core:1.19.0'
     implementation 'androidx.camera:camera-camera2:1.6.2'
     implementation 'androidx.camera:camera-lifecycle:1.6.2'
     implementation 'androidx.camera:camera-view:1.6.2'

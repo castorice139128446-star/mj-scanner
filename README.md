@@ -1,4 +1,4 @@
-# mj扫码器 1.0.1
+# mj扫码器 1.0.2
 
 以已交付的0.1.1 U净打开版为基础，提供黑白和冰蓝配色的扫码界面。应用名称为“mj扫码器”，图标使用用户提供的原图制作，未重绘人物。
 
@@ -22,16 +22,27 @@
 
 ## 安装与发布构建
 
-`mj-scanner-1.0.1.apk` 为Release构建，android:debuggable=false，版本号1.0.1 / versionCode 7。保留原包名及证书，可直接覆盖1.0.0及预览版。发布签名已单独保存在本机用户目录的 `.android/mj-scanner-release.keystore`，签名配置为 `.android/mj-scanner-signing.properties`，不包含在源码压缩包或APK中。证书沿用原安装身份，新的密钥存储使用独立密码保护。
+两个 APK 均为不可调试的 Release 构建，版本号 1.0.2，versionCode 8，沿用原包名和发布签名，可覆盖 1.0.0 和 1.0.1。签名配置保存在本机用户目录的 `.android/mj-scanner-signing.properties`。
+
+| 安装包 | 适用架构 | 大小 | 较 1.0.1 减少 |
+| --- | --- | ---: | ---: |
+| `mj-scanner-1.0.2-arm64-v8a.apk` | arm64-v8a | 8,513,677 字节（8.51 MB） | 77.75% |
+| `mj-scanner-1.0.2-universal.apk` | arm64-v8a、armeabi-v7a、x86、x86_64 | 24,013,689 字节（24.01 MB） | 37.25% |
+
+1.0.1 安装包为 38,267,919 字节（38.27 MB）。1.0.2 启用 R8 代码和资源压缩，将语言资源限定为中文和英文，并随包提供 ML Kit 离线模型。
 
 支持Android12及以上，targetSdk36。权限仍只有相机及库所需的本包签名权限；没有网络、录音、无障碍权限，不保存扫码记录。模型随APK打包，可在本机识别。
 
 ## 验证范围
 
-保留9项二维码格式与防重复测试，并对Release构建做lint、签名、非调试标记及16KB对齐检查。1.0.0已在Android16只读模拟器核对界面、相机权限及点击对焦流程。1.0.1核对覆盖安装和两种二维码打开U净；本次模拟器的U净停在首次隐私协议提示，未代用户同意或登录，未验证本次已登录后的最终扫一扫页面。扫一扫入口复用此前保存的原App路由证据。不同U净版本及手机的最终扫一扫页面仍需实测。模拟器不能代替真实镜头对焦及扫码性能测试。
+9 项单元测试通过，Release lint 有 0 个错误和 22 个警告。两个 APK 均通过发布签名、权限、非调试标记及 16 KB 对齐检查。
+
+在 Android 16 x86_64 只读模拟器中，通用包覆盖 1.0.1 成功，CameraX 预览进入取景状态，点按后显示“对焦完成”。飞行模式下关闭 Wi‑Fi、停用 Google Play 服务后，使用“相册识别”读取测试二维码，成功启动 U净 App。模拟器验证覆盖到 U净启动页。ARM64 包的运行和真机相机表现仍需实测。
+
+同一会话中，相机预览保持前台，启动 12 秒后每隔约 2 秒采样一次。三次 `dumpsys meminfo` 的 `TOTAL PSS` 中位数为 1.0.1 的 62,374 KiB（60.9 MiB）和 1.0.2 通用包的 60,526 KiB（59.1 MiB）。通用包内存样本的 Native Heap PSS 为 20,740 KiB，Dalvik Heap PSS 为 7,934 KiB，`App Summary` 中的 Code 和 Graphics 分别为 12,040 KiB 和 0 KiB。
 
 ## 构建源码
 
-源码位于MjScanner目录。使用现有AndroidSDK和JDK17+，通过Gradle运行 `:app:assembleRelease :app:testDebugUnitTest :app:lintRelease`。Release签名需要本机上述私有签名文件；Debug构建可用于独立开发测试，但不是交付的Release安装包。
+使用 Android SDK 和 JDK 17+，运行 `.\gradlew.bat :app:testDebugUnitTest :app:lintRelease :app:assembleRelease`。构建结束后运行 `.\gradlew.bat --stop`。Release 签名需要本机的签名配置文件。
 
 参考：[CameraX对焦和测光](https://developer.android.com/media/camera/camerax/configuration)、[CameraControl API](https://developer.android.com/reference/androidx/camera/core/CameraControl)。
