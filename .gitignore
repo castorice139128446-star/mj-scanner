@@ -1,0 +1,14 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+*.hprof
+captures/
+.cxx/
+.externalNativeBuild/
+*.keystore
+*.jks
+*-signing.properties
+.DS_Store
+Thumbs.db
