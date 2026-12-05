@@ -2,4 +2,7 @@
     <string name="ujing_sending_captcha">正在获取验证码…</string>
     <string name="ujing_logging_in">正在登录…</string>
     <string name="ujing_captcha_countdown">%1$d 秒后重发</string>
+    <string name="update_checking">检查更新中…</string>
+    <string name="update_up_to_date">当前已是最新版本 v%1$s</string>
+    <string name="update_available_badge">新版本 v%1$s</string>
 </resources>
