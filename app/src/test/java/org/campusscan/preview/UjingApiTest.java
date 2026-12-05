@@ -1,6 +1,8 @@
 package org.campusscan.preview;
 
 import org.junit.Test;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 import static org.campusscan.preview.UjingResolveResult.Outcome.*;
@@ -10,6 +12,8 @@ public class UjingApiTest {
     private static final String MOBILE = "13800000000";
     private static final String DEVICE = "example-device_01";
     private static final String INSTALL_ID = "test-install-id";
+    private static final String TOKEN = "example.jwt.token";
+    private static final String RAW_QR = "http://app.littleswan.com/u_download.html?type=Ujing& uuid=ABCDEFGH0123456789XYZ";
 
     @Test public void mobileAndCaptchaValidation() {
         assertTrue(UjingApi.isValidMobile(MOBILE));
@@ -47,12 +51,60 @@ public class UjingApiTest {
     }
 
     @Test public void resolveUsesBearerAndPreservesOriginalQr() {
-        String raw = "http://app.littleswan.com/u_download.html?type=Ujing& uuid=ABCDEFGH0123456789XYZ";
-        UjingApi.Request request = UjingApi.resolveRequest("example.jwt.token", raw, INSTALL_ID);
-        assertEquals("https://phoenix.ujing.online/api/v1/washer/devices/scanWasherCode", request.url());
-        assertEquals(Map.of("qrCode", raw, "scanWay", 0), request.body());
+        UjingApi.Request request = UjingApi.resolveRequest(TOKEN, RAW_QR, INSTALL_ID);
+        assertEquals("https://phoenix.ujing.online/api/v1/app/devices/scanWasherCode", request.url());
+        assertEquals(Map.of("qrCode", RAW_QR, "scanWay", 0), request.body());
         assertEquals(Map.of("Authorization", "Bearer example.jwt.token", "Content-Type", "application/json; charset=utf-8",
             "x-app-code", "BA", "x-app-version", "1.1.5", "x-mobile-id", INSTALL_ID), request.headers());
+    }
+
+    @Test public void weexResolveUsesOnlyTheOriginalQrInTheBody() {
+        UjingApi.Request request = UjingApi.weexResolveRequest(TOKEN, RAW_QR, INSTALL_ID);
+        assertEquals("https://phoenix.ujing.online/api/v1/devices/scanWasherCode", request.url());
+        assertEquals(Map.of("qrCode", RAW_QR), request.body());
+        assertEquals(UjingApi.resolveRequest(TOKEN, RAW_QR, INSTALL_ID).headers(), request.headers());
+    }
+
+    @Test public void http404RetriesWeexBeforeParsingThePrimaryResponse() {
+        List<UjingApi.Request> requests = new ArrayList<>();
+        UjingResolveResult result = UjingApi.resolveWasherQr(TOKEN, RAW_QR, INSTALL_ID, request -> {
+            requests.add(request);
+            if (requests.size() == 1) return response(404, Map.of("code", 401));
+            return response(200, Map.of("code", 0, "data", fields(Map.of("deviceId", DEVICE))));
+        });
+
+        assertEquals(List.of(UjingApi.resolveRequest(TOKEN, RAW_QR, INSTALL_ID),
+            UjingApi.weexResolveRequest(TOKEN, RAW_QR, INSTALL_ID)), requests);
+        assertProgram(1, result);
+    }
+
+    @Test public void weexHttp404DoesNotRetryAgain() {
+        List<UjingApi.Request> requests = new ArrayList<>();
+        UjingResolveResult result = UjingApi.resolveWasherQr(TOKEN, RAW_QR, INSTALL_ID, request -> {
+            requests.add(request);
+            assertTrue("Expected at most two requests", requests.size() <= 2);
+            return new UjingApi.Response(404, null);
+        });
+
+        assertEquals(List.of(UjingApi.resolveRequest(TOKEN, RAW_QR, INSTALL_ID),
+            UjingApi.weexResolveRequest(TOKEN, RAW_QR, INSTALL_ID)), requests);
+        assertEquals(FALLBACK, result.outcome());
+        assertEquals("U净请求失败（HTTP 404）", result.message());
+    }
+
+    @Test public void onlyHttp404RetriesWeex() {
+        List<UjingApi.Response> responses = List.of(new UjingApi.Response(401, null),
+            new UjingApi.Response(500, null), response(200, Map.of("code", 404)));
+        for (UjingApi.Response response : responses) {
+            List<UjingApi.Request> requests = new ArrayList<>();
+            UjingResolveResult result = UjingApi.resolveWasherQr(TOKEN, RAW_QR, INSTALL_ID, request -> {
+                requests.add(request);
+                return response;
+            });
+
+            assertEquals(List.of(UjingApi.resolveRequest(TOKEN, RAW_QR, INSTALL_ID)), requests);
+            assertEquals(UjingApi.parseResolve(response), result);
+        }
     }
 
     @Test public void captchaRequiresBothHttpAndBusinessSuccess() {

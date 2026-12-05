@@ -15,8 +15,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
 
+import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
+
 final class UjingApi {
     private static final String BASE_URL = "https://phoenix.ujing.online/api/";
+    private static final String RESOLVE_URL = BASE_URL + "v1/app/devices/scanWasherCode";
     private static final Pattern MOBILE = Pattern.compile("1[3-9][0-9]{9}");
     private static final Pattern CAPTCHA = Pattern.compile("[0-9]{4,8}");
     private static final Pattern DEVICE_ID = Pattern.compile("[A-Za-z0-9_-]{8,64}");
@@ -43,6 +46,11 @@ final class UjingApi {
     // The Android JSON adapter and JVM fixtures both expose the same response fields.
     interface Fields {
         Object get(String key);
+    }
+
+    @FunctionalInterface
+    interface RequestExchange {
+        Response execute(Request request) throws IOException;
     }
 
     static boolean isValidMobile(String mobile) {
@@ -73,12 +81,21 @@ final class UjingApi {
     }
 
     static UjingResolveResult resolveWasherQr(String token, String rawQrCode, String deviceId) {
+        return resolveWasherQr(token, rawQrCode, deviceId, UjingApi::exchange);
+    }
+
+    static UjingResolveResult resolveWasherQr(String token, String rawQrCode, String deviceId,
+                                            RequestExchange requestExchange) {
         if (token == null || token.trim().isEmpty()) return UjingResolveResult.authExpired();
         if (rawQrCode == null || rawQrCode.trim().isEmpty() || rawQrCode.length() > 2048) {
             return UjingResolveResult.fallback("无法读取 U净二维码");
         }
         try {
-            return parseResolve(exchange(resolveRequest(token, rawQrCode, deviceId)));
+            Response response = requestExchange.execute(resolveRequest(token, rawQrCode, deviceId));
+            if (response.status() == HTTP_NOT_FOUND) {
+                response = requestExchange.execute(weexResolveRequest(token, rawQrCode, deviceId));
+            }
+            return parseResolve(response);
         } catch (IOException e) {
             return UjingResolveResult.fallback(NETWORK_ERROR);
         }
@@ -100,11 +117,19 @@ final class UjingApi {
     }
 
     static Request resolveRequest(String token, String rawQrCode, String deviceId) {
-        return new Request(BASE_URL + "v1/washer/devices/scanWasherCode", Map.of(
+        return new Request(RESOLVE_URL, resolveHeaders(token, deviceId), Map.of("qrCode", rawQrCode, "scanWay", 0));
+    }
+
+    static Request weexResolveRequest(String token, String rawQrCode, String deviceId) {
+        return new Request(BASE_URL + "v1/devices/scanWasherCode", resolveHeaders(token, deviceId),
+            Map.of("qrCode", rawQrCode));
+    }
+
+    private static Map<String, String> resolveHeaders(String token, String deviceId) {
+        return Map.of(
             "Authorization", "Bearer " + token,
             "Content-Type", "application/json; charset=utf-8",
-            "x-app-code", "BA", "x-app-version", "1.1.5", "x-mobile-id", deviceId),
-            Map.of("qrCode", rawQrCode, "scanWay", 0));
+            "x-app-code", "BA", "x-app-version", "1.1.5", "x-mobile-id", deviceId);
     }
 
     private static Map<String, String> authHeaders(String deviceId, String brand, String model) {
@@ -131,6 +156,10 @@ final class UjingApi {
             }
             int status = connection.getResponseCode();
             if (request.headers().containsKey("Authorization") && isAuthCode(status)) {
+                return new Response(status, null);
+            }
+            if (status == HTTP_NOT_FOUND && RESOLVE_URL.equals(request.url())) {
+                // A primary-route 404 triggers Weex regardless of its response body.
                 return new Response(status, null);
             }
             try (InputStream input = status >= 400 ? connection.getErrorStream() : connection.getInputStream()) {

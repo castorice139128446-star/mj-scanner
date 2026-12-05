@@ -498,6 +498,7 @@ public final class MainActivity extends ComponentActivity {
                 ? "U净登录已失效，请重新扫码" : "请重新扫描 U净设备码");
             return;
         }
+        String fallbackReason = result.message();
         if (result.outcome() == UjingResolveResult.Outcome.DIRECT_LANDING) {
             status.setText("正在打开 U净设备页…");
             try {
@@ -505,11 +506,19 @@ public final class MainActivity extends ComponentActivity {
                 returningFromTarget = true;
                 return;
             } catch (ActivityNotFoundException | SecurityException ignored) {
-                // Older U净 installations may expose only the scanner scheme.
+                fallbackReason = "原 App 未开放直达入口";
             }
         }
-        returnNotice = result.outcome() == UjingResolveResult.Outcome.AUTH_EXPIRED
-            ? "U净登录已失效，已打开原 App 扫一扫" : "未能直达，已打开 U净扫一扫";
+        if (result.outcome() == UjingResolveResult.Outcome.AUTH_EXPIRED) {
+            returnNotice = "U净登录已失效，已打开原 App 扫一扫";
+        } else {
+            String brief = fallbackReason == null ? "" : fallbackReason.replaceAll("[\\p{Cntrl}\\p{Z}]+", " ").trim();
+            if (brief.codePointCount(0, brief.length()) > 40) {
+                brief = brief.substring(0, brief.offsetByCodePoints(0, 39)) + "…";
+            }
+            returnNotice = brief.isEmpty() ? "未能直达，已打开 U净扫一扫"
+                : "未能直达（" + brief + "），已打开 U净扫一扫";
+        }
         status.setText(returnNotice);
         openScannerRoute(code);
     }
