@@ -31,12 +31,14 @@ import com.google.mlkit.vision.barcode.*;
 import com.google.mlkit.vision.barcode.common.Barcode;
 import com.google.mlkit.vision.common.InputImage;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 public final class MainActivity extends ComponentActivity {
     private static final int BG=0xFF080B12, SURFACE=0xF2141923, ACCENT=0xFF86C8FF, MUTED=0xFF929DAF;
+    private static final String DEFAULT_FOCUS_HINT = "自动对焦 · 轻点对焦 · 双指缩放";
     private final ExecutorService executor=Executors.newSingleThreadExecutor();
     private final ExecutorService ujingExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean processing=new AtomicBoolean(false);
@@ -62,6 +64,7 @@ public final class MainActivity extends ComponentActivity {
     private long captchaReadyAt;
     private volatile boolean paused,foreground;
     private boolean starting,torch,returningFromTarget,askedPermission;
+    private boolean ignoreTapForScale;
     private int focusGeneration;
 
     private final ActivityResultLauncher<String> permission=registerForActivityResult(new ActivityResultContracts.RequestPermission(),granted->{
@@ -99,7 +102,7 @@ public final class MainActivity extends ComponentActivity {
         preview=new PreviewView(this);
         preview.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
         preview.setScaleType(PreviewView.ScaleType.FILL_CENTER);
-        preview.setContentDescription("相机取景画面，轻点可对焦");
+        preview.setContentDescription("相机取景画面，轻点可对焦，双指可缩放");
         root.addView(preview,new FrameLayout.LayoutParams(-1,-1));
         chrome=new ChromeView(this);root.addView(chrome,new FrameLayout.LayoutParams(-1,-1));
 
@@ -167,16 +170,75 @@ public final class MainActivity extends ComponentActivity {
         TextView privacy=text("本机识别  ·  不保存扫码记录",11,0xFF9AA7BB);privacy.setGravity(Gravity.CENTER);privacy.setPadding(0,dp(17),0,dp(16));privacy.setBackgroundColor(0xE6080B12);safe.addView(privacy,new LinearLayout.LayoutParams(-1,-2));
 
         focusView=new FocusView(this);root.addView(focusView,new FrameLayout.LayoutParams(-1,-1));
-        GestureDetector gestures=new GestureDetector(this,new GestureDetector.SimpleOnGestureListener(){
-            @Override public boolean onDown(MotionEvent e){return camera!=null&&!paused;}
-            @Override public boolean onSingleTapUp(MotionEvent e){preview.performClick();focusAt(e.getX(),e.getY(),true);return true;}
-        });
-        preview.setOnTouchListener((v,event)->gestures.onTouchEvent(event));
+        installPreviewGestures();
         preview.getPreviewStreamState().observe(this,state->{
             if(state==PreviewView.StreamState.STREAMING)finder.setRunning(true);
             else finder.setRunning(false);
         });
         safe.requestApplyInsets();
+    }
+
+    private void installPreviewGestures() {
+        ScaleGestureDetector scaleDetector = new ScaleGestureDetector(this,
+            new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                @Override public boolean onScaleBegin(ScaleGestureDetector detector) {
+                    ignoreTapForScale = true;
+                    return camera != null && !paused && foreground;
+                }
+
+                @Override public boolean onScale(ScaleGestureDetector detector) {
+                    ignoreTapForScale = true;
+                    Camera active = camera;
+                    if (active == null || paused || !foreground) return false;
+                    ZoomState zoomState = active.getCameraInfo().getZoomState().getValue();
+                    if (zoomState == null) return false;
+
+                    float current = zoomState.getZoomRatio();
+                    float target = CameraZoom.nextZoomRatio(current, detector.getScaleFactor(),
+                        zoomState.getMinZoomRatio(), zoomState.getMaxZoomRatio());
+                    if (target != current && !applyZoomRatio(active, target)) return false;
+
+                    focusGeneration++;
+                    focusHint.setText(String.format(Locale.US, "缩放 %.1fx", target));
+                    return true;
+                }
+
+                @Override public void onScaleEnd(ScaleGestureDetector detector) {
+                    restoreFocusHint(focusGeneration);
+                }
+            });
+        scaleDetector.setQuickScaleEnabled(false);
+        scaleDetector.setStylusScaleEnabled(false);
+
+        GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent event) {
+                return camera != null && !paused && foreground;
+            }
+
+            @Override public boolean onSingleTapUp(MotionEvent event) {
+                if (ignoreTapForScale || scaleDetector.isInProgress()) return false;
+                preview.performClick();
+                focusAt(event.getX(), event.getY(), true);
+                return true;
+            }
+        });
+        preview.setOnTouchListener((view, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN && event.getPointerCount() == 1) {
+                ignoreTapForScale = false;
+            }
+            if (event.getPointerCount() > 1) ignoreTapForScale = true;
+            scaleDetector.onTouchEvent(event);
+            return gestures.onTouchEvent(event) || ignoreTapForScale;
+        });
+    }
+
+    private static boolean applyZoomRatio(Camera camera, float ratio) {
+        try {
+            camera.getCameraControl().setZoomRatio(ratio);
+            return true;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
     }
 
     private void updateUjingChip() {
@@ -418,7 +480,7 @@ public final class MainActivity extends ComponentActivity {
                 cameraButton.setVisibility(View.GONE);
                 boolean flash=camera.getCameraInfo().hasFlashUnit();torchButton.setEnabled(flash);torchButton.setAlpha(flash?1f:.45f);
                 if(!flash)torchButton.setContentDescription("手电筒，当前设备不支持闪光灯");
-                focusHint.setText("自动对焦 · 轻点画面调整");status.setText("对准二维码开始识别");
+                focusHint.setText(DEFAULT_FOCUS_HINT);status.setText("对准二维码开始识别");
             }catch(Exception ex){camera=null;status.setText("相机暂不可用，可以从相册识别");cameraButton.setVisibility(View.VISIBLE);cameraButton.setText("重试开启相机");}
             finally{starting=false;}
         },getMainExecutor());
@@ -445,7 +507,13 @@ public final class MainActivity extends ComponentActivity {
         }catch(RuntimeException ignored){if(manual)restoreFocusHint(generation);}
     }
 
-    private void restoreFocusHint(int generation){focusHint.postDelayed(()->{if(!isDestroyed()&&generation==focusGeneration)focusHint.setText("自动对焦 · 轻点画面调整");},1800);}
+    private void restoreFocusHint(int generation) {
+        focusHint.postDelayed(() -> {
+            if (!isDestroyed() && generation == focusGeneration) {
+                focusHint.setText(DEFAULT_FOCUS_HINT);
+            }
+        }, 1800);
+    }
     private void toggleTorch(){
         if(camera==null||!camera.getCameraInfo().hasFlashUnit())return;
         torch=!torch;camera.getCameraControl().enableTorch(torch);torchButton.setText(torch?"关闭灯光":"手电筒");
@@ -636,8 +704,28 @@ public final class MainActivity extends ComponentActivity {
     }
     @Override public void onResume(){
         super.onResume();foreground=true;
-        if(returningFromTarget){returningFromTarget=false;paused=false;status.setText(returnNotice==null?"移开二维码后，可继续扫描":returnNotice);returnNotice=null;}
-        if(preview!=null&&checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED){if(camera==null)startCamera();else camera.getCameraControl().cancelFocusAndMetering();}
+        if (returningFromTarget) {
+            returningFromTarget = false;
+            paused = false;
+            status.setText(returnNotice == null ? "移开二维码后，可继续扫描" : returnNotice);
+            returnNotice = null;
+            if (camera != null) {
+                ZoomState zoomState = camera.getCameraInfo().getZoomState().getValue();
+                if (zoomState != null) {
+                    float normal = CameraZoom.nextZoomRatio(1f, 1f,
+                        zoomState.getMinZoomRatio(), zoomState.getMaxZoomRatio());
+                    applyZoomRatio(camera, normal);
+                }
+            }
+        }
+        if (preview != null && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            if (camera == null) {
+                startCamera();
+            } else {
+                camera.getCameraControl().cancelFocusAndMetering();
+                focusHint.setText(DEFAULT_FOCUS_HINT);
+            }
+        }
     }
     @Override public void onPause(){
         foreground=false;super.onPause();focusGeneration++;if(finder!=null)finder.setRunning(false);if(focusView!=null)focusView.clear();
