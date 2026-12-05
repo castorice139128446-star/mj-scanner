@@ -2,6 +2,7 @@ package org.campusscan.preview;
 
 import android.Manifest;
 import android.animation.ValueAnimator;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
@@ -12,6 +13,10 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.CountDownTimer;
+import android.os.SystemClock;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.view.*;
 import android.widget.*;
 import androidx.activity.ComponentActivity;
@@ -32,6 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class MainActivity extends ComponentActivity {
     private static final int BG=0xFF080B12, SURFACE=0xF2141923, ACCENT=0xFF86C8FF, MUTED=0xFF929DAF;
     private final ExecutorService executor=Executors.newSingleThreadExecutor();
+    private final ExecutorService ujingExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean processing=new AtomicBoolean(false);
     private final BarcodeScanner scanner=BarcodeScanning.getClient(new BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build());
     private final ScanGate gate=new ScanGate();
@@ -45,6 +51,14 @@ public final class MainActivity extends ComponentActivity {
     private Camera camera;
     private ProcessCameraProvider provider;
     private DeviceCode recoveryCode;
+    private String recoveryRaw;
+    private String returnNotice;
+    private UjingAuthStore ujingAuth;
+    private TextView ujingChip;
+    private AlertDialog ujingDialog;
+    private UjingLoginForm ujingForm;
+    private boolean captchaInFlight;
+    private long captchaReadyAt;
     private volatile boolean paused,foreground;
     private boolean starting,torch,returningFromTarget,askedPermission;
     private int focusGeneration;
@@ -58,7 +72,7 @@ public final class MainActivity extends ComponentActivity {
         }
     });
     private final ActivityResultLauncher<String[]> photo=registerForActivityResult(new ActivityResultContracts.OpenDocument(),uri->{
-        if(uri==null)return;
+        if (uri == null) { paused = false; return; }
         paused=true;recovery.setVisibility(View.GONE);
         try{scanPhoto(InputImage.fromFilePath(this,uri));}
         catch(Exception ex){paused=false;status.setText("图片无法读取，请换一张照片");}
@@ -67,6 +81,8 @@ public final class MainActivity extends ComponentActivity {
     @Override public void onCreate(Bundle state){
         super.onCreate(state);
         askedPermission=state!=null&&state.getBoolean("askedCamera");
+        captchaReadyAt = state == null ? 0 : state.getLong("captchaReadyAt");
+        ujingAuth = new UjingAuthStore(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setDecorFitsSystemWindows(false);
         getWindow().setStatusBarColor(Color.TRANSPARENT);
@@ -126,18 +142,28 @@ public final class MainActivity extends ComponentActivity {
         for(String name:new String[]{"胖乖生活","智慧笑联","U净"}){
             TextView chip=text(name,11,0xFFADB9CC);chip.setPadding(dp(11),dp(5),dp(11),dp(5));chip.setBackground(shape(0xFF1C2330,10,0));
             LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,-2);p.setMargins(dp(4),0,dp(4),0);providers.addView(chip,p);
+            if (name.equals("U净")) {
+                ujingChip = chip;
+                chip.setOnClickListener(v -> showUjingLogin());
+                updateUjingChip();
+            }
         }
         recovery=new LinearLayout(this);recovery.setVisibility(View.GONE);card.addView(recovery,new LinearLayout.LayoutParams(-1,-2));
         Button retry=button("重试",false,0),official=button("打开原应用",false,0);
         addAction(recovery,retry);addAction(recovery,official);
-        retry.setOnClickListener(v->{if(recoveryCode!=null)openDevice(recoveryCode);});
+        retry.setOnClickListener(v->{if(recoveryCode!=null&&!paused)openDevice(recoveryCode,recoveryRaw);});
         official.setOnClickListener(v->{if(recoveryCode!=null)openOfficial(recoveryCode);});
         LinearLayout actions=new LinearLayout(this);card.addView(actions,new LinearLayout.LayoutParams(-1,-2));
         Button album=button("相册识别",false,R.drawable.ic_photo);torchButton=button("手电筒",false,R.drawable.ic_flash);
         addAction(actions,album);addAction(actions,torchButton);
-        album.setOnClickListener(v->photo.launch(new String[]{"image/*"}));
+        album.setOnClickListener(v -> {
+            if (!paused) {
+                paused = true;
+                photo.launch(new String[]{"image/*"});
+            }
+        });
         torchButton.setEnabled(false);torchButton.setAlpha(.45f);torchButton.setOnClickListener(v->toggleTorch());
-        TextView privacy=text("仅本机识别  ·  不保存扫码记录",11,0xFF9AA7BB);privacy.setGravity(Gravity.CENTER);privacy.setPadding(0,dp(17),0,dp(16));privacy.setBackgroundColor(0xE6080B12);safe.addView(privacy,new LinearLayout.LayoutParams(-1,-2));
+        TextView privacy=text("本机识别  ·  不保存扫码记录",11,0xFF9AA7BB);privacy.setGravity(Gravity.CENTER);privacy.setPadding(0,dp(17),0,dp(16));privacy.setBackgroundColor(0xE6080B12);safe.addView(privacy,new LinearLayout.LayoutParams(-1,-2));
 
         focusView=new FocusView(this);root.addView(focusView,new FrameLayout.LayoutParams(-1,-1));
         GestureDetector gestures=new GestureDetector(this,new GestureDetector.SimpleOnGestureListener(){
@@ -150,6 +176,220 @@ public final class MainActivity extends ComponentActivity {
             else finder.setRunning(false);
         });
         safe.requestApplyInsets();
+    }
+
+    private void updateUjingChip() {
+        boolean loggedIn = ujingAuth.isLoggedIn();
+        ujingChip.setText(loggedIn ? "U净 · 已登录" : "U净 · 未登录");
+        ujingChip.setTextColor(ACCENT);
+        ujingChip.setBackground(new RippleDrawable(ColorStateList.valueOf(0x4086C8FF),
+            shape(loggedIn ? 0xFF20364A : 0xFF192532, 10, 0xFF527594), null));
+    }
+
+    private void showUjingLogin() {
+        if (paused) return;
+        paused = true;
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(20), dp(20), dp(14));
+        content.setFocusableInTouchMode(true);
+        TextView title = text("U净登录", 20, Color.WHITE);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        content.addView(title);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
+        AlertDialog dialog = new AlertDialog.Builder(this).setView(scroll).create();
+        ujingDialog = dialog;
+        if (ujingAuth.isLoggedIn()) {
+            addDialogText(content, "当前账号：" + ujingAuth.getMaskedMobile(), ACCENT);
+            addDialogText(content, "扫描 U净设备码将尝试直达原 App 程序页；如遇异常将自动打开 U净扫一扫。若与原 App 登录冲突，可随时退出本页登录。", MUTED);
+            LinearLayout actions = new LinearLayout(this);
+            content.addView(actions);
+            Button logout = button("退出登录", true, 0);
+            Button close = button("关闭", false, 0);
+            addAction(actions, close);
+            addAction(actions, logout);
+            logout.setOnClickListener(v -> {
+                ujingAuth.clearSession();
+                updateUjingChip();
+                status.setText("U净已退出本机登录");
+                dialog.dismiss();
+            });
+            close.setOnClickListener(v -> dialog.dismiss());
+        } else {
+            ujingForm = new UjingLoginForm(dialog, content);
+            ujingForm.refreshCaptchaTimer();
+        }
+        dialog.setOnDismissListener(ignored -> {
+            if (ujingForm != null) ujingForm.cancelTimer();
+            ujingForm = null;
+            ujingDialog = null;
+            paused = false;
+        });
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(shape(SURFACE, 22, 0xFF35465A));
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        content.requestFocus();
+    }
+
+    private void addDialogText(LinearLayout content, String value, int color) {
+        TextView description = text(value, 14, color);
+        description.setPadding(0, dp(10), 0, dp(10));
+        content.addView(description);
+    }
+
+    private EditText ujingInput(String hint, int inputType, int maxLength) {
+        EditText field = new EditText(this);
+        field.setHint(hint);
+        field.setSingleLine(true);
+        field.setInputType(inputType);
+        field.setFilters(new InputFilter[]{new InputFilter.LengthFilter(maxLength)});
+        field.setTextColor(Color.WHITE);
+        field.setHintTextColor(MUTED);
+        field.setTextSize(15);
+        field.setPadding(dp(12), 0, dp(12), 0);
+        field.setBackground(shape(BG, 12, 0xFF425570));
+        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        return field;
+    }
+
+    private final class UjingLoginForm {
+        private final AlertDialog dialog;
+        private final EditText mobile, captcha;
+        private final TextView feedback;
+        private final Button send, login, cancel;
+        private CountDownTimer timer;
+        private boolean loggingIn;
+
+        UjingLoginForm(AlertDialog dialog, LinearLayout content) {
+            this.dialog = dialog;
+            addDialogText(content, "登录后扫 U净码将自动查询设备并直达原 App 程序页；不登录仍可打开 U净扫一扫。凭据仅保存在本机。", MUTED);
+            mobile = ujingInput("手机号", InputType.TYPE_CLASS_PHONE, 11);
+            content.addView(mobile, new LinearLayout.LayoutParams(-1, dp(48)));
+
+            LinearLayout captchaRow = new LinearLayout(MainActivity.this);
+            LinearLayout.LayoutParams row = new LinearLayout.LayoutParams(-1, -2);
+            row.topMargin = dp(10);
+            content.addView(captchaRow, row);
+            captcha = ujingInput("短信验证码", InputType.TYPE_CLASS_NUMBER, 6);
+            captchaRow.addView(captcha, new LinearLayout.LayoutParams(0, dp(48), 1));
+            send = button("获取验证码", false, 0);
+            LinearLayout.LayoutParams sendLayout = new LinearLayout.LayoutParams(-2, dp(48));
+            sendLayout.leftMargin = dp(8);
+            captchaRow.addView(send, sendLayout);
+
+            feedback = text("", 13, ACCENT);
+            feedback.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            feedback.setPadding(0, dp(8), 0, 0);
+            content.addView(feedback);
+
+            LinearLayout actions = new LinearLayout(MainActivity.this);
+            content.addView(actions);
+            cancel = button("取消", false, 0);
+            login = button("登录", true, 0);
+            addAction(actions, cancel);
+            addAction(actions, login);
+            cancel.setOnClickListener(v -> dialog.dismiss());
+            send.setOnClickListener(v -> sendCaptcha());
+            login.setOnClickListener(v -> login());
+        }
+
+        private void sendCaptcha() {
+            String number = mobile.getText().toString().trim();
+            if (!UjingApi.isValidMobile(number)) {
+                feedback.setText("请输入有效的 11 位手机号");
+                return;
+            }
+            captchaInFlight = true;
+            captchaReadyAt = SystemClock.elapsedRealtime() + 60_000;
+            refreshCaptchaTimer();
+            feedback.setText(R.string.ujing_sending_captcha);
+            String deviceId = ujingAuth.getOrCreateDeviceId();
+            ujingExecutor.execute(() -> {
+                UjingApi.CaptchaResult result = UjingApi.sendCaptcha(number, deviceId);
+                runOnUiThread(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    captchaInFlight = false;
+                    captchaReadyAt = result.successful() ? SystemClock.elapsedRealtime() + 60_000 : 0;
+                    if (ujingForm != null) ujingForm.refreshCaptchaTimer();
+                    if (ujingForm == this) feedback.setText(result.message());
+                });
+            });
+        }
+
+        private void login() {
+            String number = mobile.getText().toString().trim();
+            String code = captcha.getText().toString();
+            if (!UjingApi.isValidMobile(number)) {
+                feedback.setText("请输入有效的 11 位手机号");
+                return;
+            }
+            if (!UjingApi.isValidCaptcha(code)) {
+                feedback.setText("请输入有效的短信验证码");
+                return;
+            }
+            loggingIn = true;
+            dialog.setCancelable(false);
+            mobile.setEnabled(false);
+            captcha.setEnabled(false);
+            cancel.setEnabled(false);
+            refreshCaptchaTimer();
+            feedback.setText(R.string.ujing_logging_in);
+            String deviceId = ujingAuth.getOrCreateDeviceId();
+            ujingExecutor.execute(() -> {
+                UjingApi.LoginResult result = UjingApi.login(number, code, deviceId);
+                runOnUiThread(() -> {
+                    if (isDestroyed() || isFinishing() || ujingForm != this) return;
+                    if (result.successful()) {
+                        ujingAuth.saveSession(result.token(), result.mobile(), result.userId());
+                        updateUjingChip();
+                        status.setText("U净已登录，扫码可直达设备页");
+                        dialog.dismiss();
+                        return;
+                    }
+                    loggingIn = false;
+                    dialog.setCancelable(true);
+                    mobile.setEnabled(true);
+                    captcha.setEnabled(true);
+                    cancel.setEnabled(true);
+                    refreshCaptchaTimer();
+                    feedback.setText(result.message());
+                });
+            });
+        }
+
+        void refreshCaptchaTimer() {
+            cancelTimer();
+            login.setEnabled(!captchaInFlight && !loggingIn);
+            long remaining = captchaReadyAt - SystemClock.elapsedRealtime();
+            send.setEnabled(!captchaInFlight && !loggingIn && remaining <= 0);
+            send.setAlpha(send.isEnabled() ? 1f : .65f);
+            if (captchaInFlight) {
+                send.setText("发送中…");
+            } else if (remaining > 0) {
+                timer = new CountDownTimer(remaining, 1000) {
+                    @Override public void onTick(long millis) {
+                        send.setText(getString(R.string.ujing_captcha_countdown, (millis + 999) / 1000));
+                    }
+
+                    @Override public void onFinish() { refreshCaptchaTimer(); }
+                }.start();
+            } else {
+                send.setText("获取验证码");
+            }
+        }
+
+        void cancelTimer() {
+            if (timer != null) {
+                timer.cancel();
+                timer = null;
+            }
+        }
     }
 
     private void requestCamera(){
@@ -227,14 +467,57 @@ public final class MainActivity extends ComponentActivity {
     }
     private static String firstCode(List<Barcode> codes){for(Barcode code:codes)if(code.getRawValue()!=null)return code.getRawValue();return null;}
     private void handleCode(String raw){
-        if(isDestroyed())return;gate.block(raw);paused=true;recovery.setVisibility(View.GONE);recoveryCode=null;
-        try{openDevice(DeviceCode.parse(raw));}catch(IllegalArgumentException ex){paused=false;status.setText(ex.getMessage());}
+        if(isDestroyed())return;gate.block(raw);paused=true;recovery.setVisibility(View.GONE);recoveryCode=null;recoveryRaw=null;
+        try{openDevice(DeviceCode.parse(raw),raw);}catch(IllegalArgumentException ex){paused=false;status.setText(ex.getMessage());}
     }
-    private void openDevice(DeviceCode code){
-        recoveryCode=code;recovery.setVisibility(View.GONE);paused=true;returningFromTarget=true;
+    private void openDevice(DeviceCode code, String raw){
+        recoveryCode=code;recoveryRaw=raw;recovery.setVisibility(View.GONE);paused=true;
+        if (code.service == DeviceCode.Service.UJING && ujingAuth.isLoggedIn()) {
+            status.setText("正在查询 U净设备…");
+            String token = ujingAuth.getToken();
+            String deviceId = ujingAuth.getOrCreateDeviceId();
+            ujingExecutor.execute(() -> {
+                UjingResolveResult result = UjingApi.resolveWasherQr(token, raw, deviceId);
+                runOnUiThread(() -> finishUjingLookup(code, result));
+            });
+            return;
+        }
         status.setText(switch(code.service){case PANGGUAI->"正在打开支付宝…";case XIAOLIAN->"正在打开智慧笑联…";case UJING->"正在打开 U净扫一扫…";});
+        openScannerRoute(code);
+    }
+
+    private void finishUjingLookup(DeviceCode code, UjingResolveResult result) {
+        if (isDestroyed() || isFinishing()) return;
+        if (result.outcome() == UjingResolveResult.Outcome.AUTH_EXPIRED) {
+            ujingAuth.clearSession();
+            updateUjingChip();
+        }
+        if (!foreground) {
+            paused = false;
+            status.setText(result.outcome() == UjingResolveResult.Outcome.AUTH_EXPIRED
+                ? "U净登录已失效，请重新扫码" : "请重新扫描 U净设备码");
+            return;
+        }
+        if (result.outcome() == UjingResolveResult.Outcome.DIRECT_LANDING) {
+            status.setText("正在打开 U净设备页…");
+            try {
+                startActivity(DeviceIntents.forUjingLanding(result.landingUrl()));
+                returningFromTarget = true;
+                return;
+            } catch (ActivityNotFoundException | SecurityException ignored) {
+                // Older U净 installations may expose only the scanner scheme.
+            }
+        }
+        returnNotice = result.outcome() == UjingResolveResult.Outcome.AUTH_EXPIRED
+            ? "U净登录已失效，已打开原 App 扫一扫" : "未能直达，已打开 U净扫一扫";
+        status.setText(returnNotice);
+        openScannerRoute(code);
+    }
+
+    private void openScannerRoute(DeviceCode code) {
+        returningFromTarget=true;
         try{startActivity(DeviceIntents.forCode(code,getPackageManager()));}
-        catch(ActivityNotFoundException|SecurityException ex){returningFromTarget=false;paused=false;recovery.setVisibility(View.VISIBLE);status.setText(switch(code.service){case PANGGUAI->"未能打开支付宝，请检查安装状态";case XIAOLIAN->"未能打开智慧笑联，可重试或打开原应用";case UJING->"未能打开 U净，请检查安装状态";});}
+        catch(ActivityNotFoundException|SecurityException ex){returningFromTarget=false;returnNotice=null;paused=false;recovery.setVisibility(View.VISIBLE);status.setText(switch(code.service){case PANGGUAI->"未能打开支付宝，请检查安装状态";case XIAOLIAN->"未能打开智慧笑联，可重试或打开原应用";case UJING->"未能打开 U净，请检查安装状态";});}
     }
     private void openOfficial(DeviceCode code){
         String pkg=switch(code.service){case PANGGUAI->"com.qiekj.user";case XIAOLIAN->"com.xiaolian.prometheus";case UJING->"com.midea.vm.washer";};
@@ -244,7 +527,7 @@ public final class MainActivity extends ComponentActivity {
     }
     @Override public void onResume(){
         super.onResume();foreground=true;
-        if(returningFromTarget){returningFromTarget=false;paused=false;status.setText("移开二维码后，可继续扫描");}
+        if(returningFromTarget){returningFromTarget=false;paused=false;status.setText(returnNotice==null?"移开二维码后，可继续扫描":returnNotice);returnNotice=null;}
         if(preview!=null&&checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED){if(camera==null)startCamera();else camera.getCameraControl().cancelFocusAndMetering();}
     }
     @Override public void onPause(){
@@ -252,8 +535,12 @@ public final class MainActivity extends ComponentActivity {
         if(camera!=null){camera.getCameraControl().enableTorch(false);camera.getCameraControl().cancelFocusAndMetering();}
         torch=false;if(torchButton!=null){torchButton.setText("手电筒");torchButton.setBackground(buttonBackground(false));torchButton.setTextColor(Color.WHITE);}
     }
-    @Override public void onSaveInstanceState(Bundle state){super.onSaveInstanceState(state);state.putBoolean("askedCamera",askedPermission);}
-    @Override public void onDestroy(){if(provider!=null)provider.unbindAll();scanner.close();executor.shutdown();super.onDestroy();}
+    @Override public void onSaveInstanceState(Bundle state){super.onSaveInstanceState(state);state.putBoolean("askedCamera",askedPermission);state.putLong("captchaReadyAt",captchaReadyAt);}
+    @Override public void onDestroy(){
+        if (ujingDialog != null) ujingDialog.dismiss();
+        ujingExecutor.shutdownNow();
+        if(provider!=null)provider.unbindAll();scanner.close();executor.shutdown();super.onDestroy();
+    }
     private int dp(float value){return Math.round(value*getResources().getDisplayMetrics().density);}
     private TextView text(String value,int size,int color){TextView t=new TextView(this);t.setText(value);t.setTextSize(size);t.setTextColor(color);t.setFontFeatureSettings("kern");return t;}
     private GradientDrawable shape(int color,int radius,int stroke){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));if(stroke!=0)d.setStroke(dp(1),stroke);return d;}

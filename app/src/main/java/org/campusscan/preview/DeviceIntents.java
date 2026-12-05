@@ -8,10 +8,30 @@ import android.nfc.NdefMessage;
 import android.nfc.NdefRecord;
 import android.nfc.NfcAdapter;
 import android.os.Parcelable;
+import java.util.regex.Pattern;
 
 /** Fixed external routes only; never use a component or app id supplied by a QR. */
 public final class DeviceIntents {
+    private static final Pattern UJING_LANDING = Pattern.compile(
+        "ujing://washer/(program\\.js\\?type=[12]&deviceId=[A-Za-z0-9_-]{8,64}|orderDetail\\.js\\?orderId=[A-Za-z0-9_-]{4,64})");
+
     private DeviceIntents() {}
+
+    public static Intent forUjingLanding(String landingUrl) {
+        validateUjingLanding(landingUrl);
+        return new Intent()
+            .setComponent(new ComponentName("com.midea.vm.washer",
+                "com.midea.vm.washer.ui.activity.OpenClickVivoActivity"))
+            .putExtra("landingURL", landingUrl)
+            .putExtra("showSplash", "0");
+    }
+
+    static void validateUjingLanding(String landingUrl) {
+        if (landingUrl == null || !UJING_LANDING.matcher(landingUrl).matches()) {
+            throw new IllegalArgumentException("不支持的 U净页面链接");
+        }
+    }
+
     public static Intent forCode(DeviceCode code, PackageManager packages) {
         if(code.service==DeviceCode.Service.UJING) {
             // Official scheme dispatcher opens its own scanner using the existing login.

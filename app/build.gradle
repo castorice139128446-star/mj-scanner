@@ -9,8 +9,8 @@ android {
         applicationId 'org.campusscan.preview'
         minSdk 31
         targetSdk 36
-        versionCode 8
-        versionName '1.0.2'
+        versionCode 9
+        versionName '1.0.3'
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     signingConfigs {
