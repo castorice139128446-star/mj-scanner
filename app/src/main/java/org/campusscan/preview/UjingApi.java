@@ -222,6 +222,13 @@ final class UjingApi {
         if (!DEVICE_ID.matcher(deviceId).matches()) {
             return UjingResolveResult.fallback("U净未返回有效的设备编号");
         }
+        int moduleType = integer(result, "moduleType", 0);
+        boolean slotMachine = Boolean.TRUE.equals(result.get("isSlotMachine"));
+        boolean needSync = Boolean.TRUE.equals(result.get("needSync"));
+        if (slotMachine && (moduleType == 5 || (moduleType == 4 && needSync))) {
+            return UjingResolveResult.fallback("该设备需要在 U净内同步");
+        }
+
         if (Boolean.FALSE.equals(result.get("createOrderEnabled"))) {
             String orderId = string(result, "orderId");
             if (ORDER_ID.matcher(orderId).matches()) {
@@ -231,17 +238,13 @@ final class UjingApi {
             return UjingResolveResult.fallback(reason.trim().isEmpty() ? "该设备暂不可下单" : reason);
         }
 
-        int moduleType = integer(result, "moduleType", 0);
-        boolean slotMachine = Boolean.TRUE.equals(result.get("isSlotMachine"));
-        if (moduleType == 1 && (slotMachine || integer(result, "status", 0) == 9)) {
-            return UjingResolveResult.fallback("该设备需要使用 U净扫一扫");
+        if (moduleType == 1) {
+            if (slotMachine || integer(result, "status", 0) == 9) {
+                return UjingResolveResult.fallback("该设备需要使用 U净扫一扫");
+            }
+            return UjingResolveResult.directLanding("ujing://washer/program.js?type=2&deviceId=" + deviceId);
         }
-        if ((moduleType == 4 || moduleType == 5) && (slotMachine
-            || Boolean.TRUE.equals(result.get("needSync")) || Boolean.TRUE.equals(result.get("needSyncBLE")))) {
-            return UjingResolveResult.fallback("该设备需要在 U净内同步");
-        }
-        return UjingResolveResult.directLanding("ujing://washer/program.js?type="
-            + (moduleType == 1 ? "2" : "1") + "&deviceId=" + deviceId);
+        return UjingResolveResult.directLanding("ujing://washer/program.js?type=1&deviceId=" + deviceId);
     }
 
     private static boolean isAuthCode(int code) {

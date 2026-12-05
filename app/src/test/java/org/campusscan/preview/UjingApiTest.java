@@ -178,15 +178,32 @@ public class UjingApiTest {
             "data", fields(Map.of("deviceId", DEVICE))))));
     }
 
-    @Test public void slotsAndNativeSyncFallBackForApplicableModules() {
+    @Test public void nordicBleSlotMachinesAndStatusNineUseScanner() {
         assertEquals(FALLBACK, resolve(Map.of("deviceId", DEVICE, "moduleType", 1, "isSlotMachine", true)).outcome());
         assertEquals(FALLBACK, resolve(Map.of("deviceId", DEVICE, "moduleType", 1, "status", 9)).outcome());
-        for (int module : new int[]{4, 5}) {
-            for (String flag : new String[]{"isSlotMachine", "needSync", "needSyncBLE"}) {
-                assertEquals(FALLBACK, resolve(Map.of("deviceId", DEVICE, "moduleType", module, flag, true)).outcome());
-            }
-        }
+    }
+
+    @Test public void nonSlotNbBleWashersOpenProgramWithSyncFlags() {
+        assertProgram(1, resolve(Map.of("deviceId", DEVICE, "moduleType", 4, "createOrderEnabled", true,
+            "isSlotMachine", false, "needSync", true, "needSyncBLE", true)));
+        assertProgram(1, resolve(Map.of("deviceId", DEVICE, "moduleType", 5, "createOrderEnabled", true,
+            "isSlotMachine", false, "needSyncBLE", true)));
+        assertProgram(1, resolve(Map.of("deviceId", DEVICE, "moduleType", 4, "needSync", true)));
         assertProgram(1, resolve(Map.of("deviceId", DEVICE, "moduleType", 2, "needSync", true)));
+    }
+
+    @Test public void nbBleSlotMachinesOnlyFallBackWhenPreSyncIsRequired() {
+        assertProgram(1, resolve(Map.of("deviceId", DEVICE, "moduleType", 4, "isSlotMachine", true,
+            "needSyncBLE", true)));
+        UjingResolveResult module4 = resolve(Map.of("deviceId", DEVICE, "moduleType", 4,
+            "isSlotMachine", true, "needSync", true, "createOrderEnabled", true));
+        assertEquals(FALLBACK, module4.outcome());
+        assertEquals("该设备需要在 U净内同步", module4.message());
+
+        UjingResolveResult module5 = resolve(Map.of("deviceId", DEVICE, "moduleType", 5,
+            "isSlotMachine", true, "createOrderEnabled", false, "orderId", "ORD_1"));
+        assertEquals(FALLBACK, module5.outcome());
+        assertEquals("该设备需要在 U净内同步", module5.message());
     }
 
     @Test public void disabledOrdersUseSafeDetailOrFallBackBeforeProgramRouting() {
@@ -195,8 +212,10 @@ public class UjingApiTest {
         assertEquals(DIRECT_LANDING, order.outcome());
         assertEquals("ujing://washer/orderDetail.js?orderId=ORD_1", order.landingUrl());
         DeviceIntents.validateUjingLanding(order.landingUrl());
-        assertEquals(FALLBACK, resolve(Map.of("deviceId", DEVICE, "createOrderEnabled", false,
-            "orderId", "ORD_1&other=2")).outcome());
+        UjingResolveResult invalidOrder = resolve(Map.of("deviceId", DEVICE, "createOrderEnabled", false,
+            "orderId", "ORD_1&other=2"));
+        assertEquals(FALLBACK, invalidOrder.outcome());
+        assertEquals("该设备暂不可下单", invalidOrder.message());
         UjingResolveResult noOrder = resolve(Map.of("deviceId", DEVICE, "createOrderEnabled", false,
             "reason", "设备维护中"));
         assertEquals(FALLBACK, noOrder.outcome());
