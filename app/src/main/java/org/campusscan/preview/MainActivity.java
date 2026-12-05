@@ -48,7 +48,7 @@ public final class MainActivity extends ComponentActivity {
     // Harmonized with laoda-site ("晨光浅色 / 午夜靛蓝" twin palette)
     private static final int BG = 0xFF090F1D;
     private static final int BG_ALT = 0xFF101A33;
-    private static final int SURFACE = 0xEB111A2E;
+    private static final int SURFACE = 0xEB121C32;
     private static final int SURFACE_SOLID = 0xFF131E35;
     private static final int SURFACE_ELEVATED = 0xFF1B2845;
     private static final int SURFACE_WELL = 0xFF0B1222;
@@ -90,10 +90,9 @@ public final class MainActivity extends ComponentActivity {
     private PreviewView preview;
     private FinderView finder;
     private FocusView focusView;
-    private ChromeView chrome;
     private TextView status, focusHint;
     private View statusDot;
-    private Button cameraButton, torchButton;
+    private IconButton cameraButton, torchButton;
     private LinearLayout recovery, ujingChip;
     private TextView ujingChipText;
     private View ujingChipDot;
@@ -118,8 +117,8 @@ public final class MainActivity extends ComponentActivity {
     private boolean starting, torch, returningFromTarget, askedPermission;
     private boolean ignoreTapForScale;
     private int focusGeneration;
-    private int currentVersionCode;
-    private String currentVersionName = "1.1.0";
+    private int currentVersionCode = 17;
+    private String currentVersionName = "1.1.1";
 
     private final ActivityResultLauncher<String> permission = registerForActivityResult(
         new ActivityResultContracts.RequestPermission(), granted -> {
@@ -127,7 +126,7 @@ public final class MainActivity extends ComponentActivity {
                 startCamera();
             } else {
                 setStatus("相机权限未开启，也可以从相册识别", Tone.WARN);
-                cameraButton.setText("开启相机权限");
+                cameraButton.setLabel("开启相机权限");
                 setFocusHint("轻点上方按钮，允许使用相机", Tone.IDLE);
             }
         });
@@ -161,6 +160,7 @@ public final class MainActivity extends ComponentActivity {
         getWindow().setDecorFitsSystemWindows(false);
         getWindow().setStatusBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarContrastEnforced(false);
 
         buildUi();
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
@@ -177,8 +177,7 @@ public final class MainActivity extends ComponentActivity {
                 currentVersionName = info.versionName.trim();
             }
         } catch (PackageManager.NameNotFoundException ignored) {
-            currentVersionCode = 16;
-            currentVersionName = "1.1.0";
+            // Use the bundled version defaults.
         }
     }
 
@@ -194,8 +193,8 @@ public final class MainActivity extends ComponentActivity {
         preview.setContentDescription("相机取景画面，轻点可对焦，双指可缩放");
         root.addView(preview, new FrameLayout.LayoutParams(-1, -1));
 
-        chrome = new ChromeView(this);
-        root.addView(chrome, new FrameLayout.LayoutParams(-1, -1));
+        finder = new FinderView(this);
+        root.addView(finder, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout safe = new LinearLayout(this);
         safe.setOrientation(LinearLayout.VERTICAL);
@@ -203,20 +202,15 @@ public final class MainActivity extends ComponentActivity {
         safe.setOnApplyWindowInsetsListener((v, insets) -> {
             Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
             safe.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-            chrome.top = bars.top;
-            chrome.bottom = bars.bottom;
-            chrome.invalidate();
             return insets;
         });
 
-        // ── 顶部磨砂渐隐栏 ──────────────────────────────────────────
+        // ── 顶部信息栏 ──────────────────────────────────────────────
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(dp(20), dp(14), dp(20), dp(16));
-        header.setBackground(new GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[]{0xEC090F1D, 0xB8090F1D, 0x00090F1D}));
+        header.setBackground(null);
         safe.addView(header, new LinearLayout.LayoutParams(-1, -2));
 
         ImageView icon = new ImageView(this);
@@ -263,13 +257,10 @@ public final class MainActivity extends ComponentActivity {
         FrameLayout scanArea = new FrameLayout(this);
         safe.addView(scanArea, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        finder = new FinderView(this);
-        scanArea.addView(finder, new FrameLayout.LayoutParams(-1, -1));
-
-        cameraButton = primaryButton("开启相机", R.drawable.ic_camera);
-        cameraButton.setPadding(dp(22), 0, dp(22), 0);
-        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(dp(168), dp(52), Gravity.CENTER);
-        cp.bottomMargin = dp(12);
+        cameraButton = new IconButton("开启相机", R.drawable.ic_camera, FG,
+            gradientButtonBg(ACCENT, ACCENT_DEEP, 0x44FFFFFF));
+        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
+            dp(168), dp(52), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         scanArea.addView(cameraButton, cp);
         cameraButton.setOnClickListener(v -> requestCamera());
 
@@ -282,11 +273,12 @@ public final class MainActivity extends ComponentActivity {
         FrameLayout.LayoutParams fh = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         fh.setMargins(dp(20), 0, dp(20), 0);
         scanArea.addView(focusHint, fh);
-        finder.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            FrameLayout.LayoutParams p = (FrameLayout.LayoutParams) focusHint.getLayoutParams();
-            p.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            p.topMargin = Math.round(finder.box.bottom) + dp(16);
-            focusHint.setLayoutParams(p);
+        scanArea.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int top = safe.getTop() + t;
+            finder.setScanBounds(safe.getLeft() + l, top, safe.getLeft() + r, safe.getTop() + b);
+            if (finder.box.isEmpty()) return;
+            setScanControlTop(focusHint, Math.round(finder.box.bottom - top) + dp(16));
+            setScanControlTop(cameraButton, Math.round(finder.box.centerY() - top) - dp(26));
         });
 
         // ── 底部悬浮控制卡片 ────────────────────────────────────────
@@ -294,7 +286,7 @@ public final class MainActivity extends ComponentActivity {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER_HORIZONTAL);
         card.setPadding(dp(16), dp(18), dp(16), dp(15));
-        card.setBackground(shape(SURFACE, 28, LINE));
+        card.setBackground(shape(SURFACE, 28, 0xFF283A5C));
         LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(-1, -2);
         cardParams.setMargins(dp(16), dp(6), dp(16), 0);
         safe.addView(card, cardParams);
@@ -343,8 +335,8 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout.LayoutParams recLp = new LinearLayout.LayoutParams(-1, -2);
         recLp.bottomMargin = dp(8);
         card.addView(recovery, recLp);
-        Button retry = secondaryButton("重试", 0);
-        Button official = secondaryButton("打开原应用", 0);
+        Button retry = secondaryButton("重试");
+        Button official = secondaryButton("打开原应用");
         addAction(recovery, retry, 46);
         addAction(recovery, official, 46);
         retry.setOnClickListener(v -> {
@@ -356,8 +348,8 @@ public final class MainActivity extends ComponentActivity {
 
         LinearLayout actions = new LinearLayout(this);
         card.addView(actions, new LinearLayout.LayoutParams(-1, -2));
-        Button album = secondaryButton("相册识别", R.drawable.ic_photo);
-        torchButton = secondaryButton("手电筒", R.drawable.ic_flash);
+        IconButton album = new IconButton("相册识别", R.drawable.ic_photo, ACCENT_LIGHT, secondaryButtonBg());
+        torchButton = new IconButton("手电筒", R.drawable.ic_flash, ACCENT_LIGHT, secondaryButtonBg());
         addAction(actions, album, 52);
         addAction(actions, torchButton, 52);
         album.setOnClickListener(v -> {
@@ -374,9 +366,7 @@ public final class MainActivity extends ComponentActivity {
         TextView privacy = text("本机离线识别  ·  不保存扫码记录", 11, MUTED);
         privacy.setGravity(Gravity.CENTER);
         privacy.setPadding(0, dp(14), 0, dp(14));
-        privacy.setBackground(new GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[]{0x00090F1D, 0xD9090F1D}));
+        privacy.setBackground(null);
         safe.addView(privacy, new LinearLayout.LayoutParams(-1, -2));
 
         focusView = new FocusView(this);
@@ -385,6 +375,15 @@ public final class MainActivity extends ComponentActivity {
         preview.getPreviewStreamState().observe(this, state ->
             finder.setRunning(state == PreviewView.StreamState.STREAMING));
         safe.requestApplyInsets();
+    }
+
+    private void setScanControlTop(View control, int top) {
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) control.getLayoutParams();
+        if (params.topMargin == top) return;
+        params.topMargin = top;
+        // The listener runs after the children have been laid out for this frame.
+        if (control.getVisibility() != View.GONE) control.offsetTopAndBottom(top - control.getTop());
+        control.setLayoutParams(params);
     }
 
     private LinearLayout.LayoutParams chipMargins() {
@@ -554,8 +553,8 @@ public final class MainActivity extends ComponentActivity {
 
         LinearLayout actions = new LinearLayout(this);
         content.addView(actions, new LinearLayout.LayoutParams(-1, -2));
-        Button later = secondaryButton("稍后再说", 0);
-        Button download = primaryButton("立即下载更新", 0);
+        Button later = secondaryButton("稍后再说");
+        Button download = primaryButton("立即下载更新");
         addAction(actions, later, 48);
         addAction(actions, download, 48);
 
@@ -745,7 +744,7 @@ public final class MainActivity extends ComponentActivity {
             LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(-1, -2);
             actLp.topMargin = dp(8);
             content.addView(actions, actLp);
-            Button close = secondaryButton("关闭", 0);
+            Button close = secondaryButton("关闭");
             Button logout = dangerButton("退出登录");
             addAction(actions, close, 48);
             addAction(actions, logout, 48);
@@ -840,8 +839,8 @@ public final class MainActivity extends ComponentActivity {
             LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(-1, -2);
             actLp.topMargin = dp(6);
             content.addView(actions, actLp);
-            cancel = secondaryButton("取消", 0);
-            login = primaryButton("登录", 0);
+            cancel = secondaryButton("取消");
+            login = primaryButton("登录");
             addAction(actions, cancel, 48);
             addAction(actions, login, 48);
             cancel.setOnClickListener(v -> dialog.dismiss());
@@ -998,7 +997,7 @@ public final class MainActivity extends ComponentActivity {
                 camera = null;
                 setStatus("相机暂不可用，可以从相册识别", Tone.WARN);
                 cameraButton.setVisibility(View.VISIBLE);
-                cameraButton.setText("重试开启相机");
+                cameraButton.setLabel("重试开启相机");
             } finally {
                 starting = false;
             }
@@ -1060,15 +1059,15 @@ public final class MainActivity extends ComponentActivity {
 
     private void applyTorchStyle(boolean active) {
         if (torchButton == null) return;
-        torchButton.setText(active ? "关闭灯光" : "手电筒");
+        torchButton.setLabel(active ? "关闭灯光" : "手电筒");
         if (active) {
             torchButton.setBackground(gradientButtonBg(AMBER_BRIGHT, AMBER, 0x44FFFFFF));
-            torchButton.setTextColor(BG);
-            setButtonIcon(torchButton, R.drawable.ic_flash, BG);
+            torchButton.setLabelColor(BG);
+            torchButton.setIconTint(BG);
         } else {
             torchButton.setBackground(secondaryButtonBg());
-            torchButton.setTextColor(FG);
-            setButtonIcon(torchButton, R.drawable.ic_flash, ACCENT_LIGHT);
+            torchButton.setLabelColor(FG);
+            torchButton.setIconTint(ACCENT_LIGHT);
         }
     }
 
@@ -1178,7 +1177,7 @@ public final class MainActivity extends ComponentActivity {
         actLp.topMargin = dp(4);
         content.addView(actions, actLp);
         Button wechat = emeraldButton("微信识别");
-        Button alipay = primaryButton("支付宝识别", 0);
+        Button alipay = primaryButton("支付宝识别");
         addAction(actions, wechat, 48);
         addAction(actions, alipay, 48);
 
@@ -1193,7 +1192,7 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(-1, -2);
         cancelLp.topMargin = dp(6);
         content.addView(cancelRow, cancelLp);
-        Button cancel = secondaryButton("取消", 0);
+        Button cancel = secondaryButton("取消");
         addAction(cancelRow, cancel, 46);
         cancel.setOnClickListener(v -> dialog.dismiss());
 
@@ -1478,20 +1477,16 @@ public final class MainActivity extends ComponentActivity {
             shape(Color.WHITE, 15, 0));
     }
 
-    private Button primaryButton(String label, int icon) {
-        Button b = baseButton(label, FG, gradientButtonBg(ACCENT, ACCENT_DEEP, 0x44FFFFFF));
-        if (icon != 0) setButtonIcon(b, icon, FG);
-        return b;
+    private Button primaryButton(String label) {
+        return baseButton(label, FG, gradientButtonBg(ACCENT, ACCENT_DEEP, 0x44FFFFFF));
     }
 
     private Button emeraldButton(String label) {
         return baseButton(label, FG, gradientButtonBg(OK, OK_DEEP, 0x44FFFFFF));
     }
 
-    private Button secondaryButton(String label, int icon) {
-        Button b = baseButton(label, FG, secondaryButtonBg());
-        if (icon != 0) setButtonIcon(b, icon, ACCENT_LIGHT);
-        return b;
+    private Button secondaryButton(String label) {
+        return baseButton(label, FG, secondaryButtonBg());
     }
 
     private Button dangerButton(String label) {
@@ -1524,51 +1519,80 @@ public final class MainActivity extends ComponentActivity {
         return b;
     }
 
-    private void setButtonIcon(Button button, int iconRes, int tintColor) {
-        Drawable drawable = getDrawable(iconRes);
-        if (drawable == null) return;
-        drawable = drawable.mutate();
-        drawable.setTint(tintColor);
-        drawable.setBounds(0, 0, dp(19), dp(19));
-        button.setCompoundDrawables(drawable, null, null, null);
-        button.setCompoundDrawablePadding(dp(8));
-    }
-
-    private void addAction(LinearLayout row, Button button, int heightDp) {
+    private void addAction(LinearLayout row, View button, int heightDp) {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(heightDp), 1);
         p.setMargins(dp(4), dp(2), dp(4), dp(2));
         row.addView(button, p);
     }
 
-    // ── 自定义绘制视图 ─────────────────────────────────────────────
+    private final class IconButton extends LinearLayout {
+        private final ImageView icon;
+        private final TextView label;
 
-    private static final class ChromeView extends View {
-        private final Paint paint = new Paint();
-        int top, bottom;
+        IconButton(String value, int iconRes, int iconTint, RippleDrawable background) {
+            super(MainActivity.this);
+            setOrientation(HORIZONTAL);
+            setGravity(Gravity.CENTER);
+            setClickable(true);
+            setFocusable(true);
+            setBackground(background);
+            setPadding(dp(8), 0, dp(8), 0);
 
-        ChromeView(Context context) {
-            super(context);
-            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            icon = new ImageView(getContext());
+            icon.setImageResource(iconRes);
+            setIconTint(iconTint);
+            icon.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(19), dp(19));
+            iconParams.setMarginEnd(dp(8));
+            addView(icon, iconParams);
+
+            label = text(value, 14, FG);
+            label.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            label.setGravity(Gravity.CENTER);
+            label.setMaxLines(2);
+            label.setEllipsize(TextUtils.TruncateAt.END);
+            label.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            addView(label, new LinearLayout.LayoutParams(-2, -2));
+            setContentDescription(value);
         }
 
         @Override
-        protected void onDraw(Canvas canvas) {
-            paint.setColor(0xEC090F1D);
-            canvas.drawRect(0, 0, getWidth(), top, paint);
-            paint.setColor(0xD9090F1D);
-            canvas.drawRect(0, getHeight() - bottom, getWidth(), getHeight(), paint);
+        public CharSequence getAccessibilityClassName() {
+            return Button.class.getName();
+        }
+
+        void setLabel(String value) {
+            label.setText(value);
+            setContentDescription(value);
+        }
+
+        void setLabelColor(int color) {
+            label.setTextColor(color);
+        }
+
+        void setIconTint(int color) {
+            icon.setImageTintList(ColorStateList.valueOf(color));
         }
     }
+
+    // ── 自定义绘制视图 ─────────────────────────────────────────────
 
     private final class FinderView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
+        private final Path corners = new Path();
         private final RectF box = new RectF();
+        private final float trailHeight = dp(34);
+        private final LinearGradient scanVeilDown = new LinearGradient(
+            0, -trailHeight, 0, 0, 0x003B7CF6, 0x3D3B7CF6, Shader.TileMode.CLAMP);
+        private final LinearGradient scanVeilUp = new LinearGradient(
+            0, 0, 0, trailHeight, 0x3D3B7CF6, 0x003B7CF6, Shader.TileMode.CLAMP);
+        private LinearGradient scrimGradient;
         private LinearGradient scanLineGradient;
-        private LinearGradient scanVeilDown;
-        private LinearGradient scanVeilUp;
         private LinearGradient cornerGradient;
-        private float trailHeight;
+        private float cornerRadius;
+        private float beamInset;
+        private boolean hasScanBounds;
         private ValueAnimator scan;
         private float fraction = 0.5f;
         private boolean movingDown = true;
@@ -1580,29 +1604,70 @@ public final class MainActivity extends ComponentActivity {
 
         @Override
         protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-            float side = Math.max(dp(120), Math.min(Math.min(w - dp(60), h - dp(84)), dp(288)));
-            float x = (w - side) / 2f;
-            float y = (h - side - dp(38)) / 2f;
+            if (w <= 0 || h <= 0) return;
+            scrimGradient = new LinearGradient(0, 0, 0, h,
+                new int[]{0xD4090F1D, 0xB0090F1D, 0xD8090F1D}, null, Shader.TileMode.CLAMP);
+            if (!hasScanBounds) updateScanWindow(0, 0, w, h);
+        }
+
+        void setScanBounds(int left, int top, int right, int bottom) {
+            hasScanBounds = true;
+            updateScanWindow(left, top, right, bottom);
+        }
+
+        private void updateScanWindow(int left, int top, int right, int bottom) {
+            int boundsW = right - left;
+            int boundsH = bottom - top;
+            float side = Math.max(dp(120), Math.min(Math.min(boundsW - dp(60), boundsH - dp(84)), dp(288)));
+            // Keep the aperture inside the scan area in compact windows.
+            side = Math.min(side, Math.min(boundsW, boundsH - dp(38)));
+            if (side <= 0) {
+                box.setEmpty();
+                path.rewind();
+                invalidate();
+                return;
+            }
+            float x = left + (boundsW - side) / 2f;
+            float y = top + (boundsH - side - dp(38)) / 2f;
+            if (box.left == x && box.top == y && box.right == x + side && box.bottom == y + side) return;
             box.set(x, y, x + side, y + side);
-            trailHeight = dp(34);
+            cornerRadius = Math.min(dp(28), side / 2f);
+            path.rewind();
+            path.addRoundRect(box, cornerRadius, cornerRadius, Path.Direction.CW);
+            buildCorners(Math.min(dp(40), side / 2f));
+            beamInset = Math.min(dp(14), side / 4f);
             scanLineGradient = new LinearGradient(
-                box.left + dp(14), 0, box.right - dp(14), 0,
+                box.left + beamInset, 0, box.right - beamInset, 0,
                 new int[]{0x0060A5FA, 0xCC60A5FA, 0xFFF8FAFC, 0xCC60A5FA, 0x0060A5FA},
                 new float[]{0f, 0.22f, 0.5f, 0.78f, 1f},
                 Shader.TileMode.CLAMP);
-            scanVeilDown = new LinearGradient(
-                0, -trailHeight, 0, 0,
-                0x003B7CF6, 0x3D3B7CF6,
-                Shader.TileMode.CLAMP);
-            scanVeilUp = new LinearGradient(
-                0, 0, 0, trailHeight,
-                0x3D3B7CF6, 0x003B7CF6,
-                Shader.TileMode.CLAMP);
             cornerGradient = new LinearGradient(
                 box.left, box.top, box.right, box.bottom,
-                new int[]{0xFFF0F9FF, 0xFF93C5FD, 0xFF60A5FA},
+                new int[]{0xFFFFFFFF, 0xFFBAE6FD, 0xFF60A5FA},
                 null,
                 Shader.TileMode.CLAMP);
+            invalidate();
+        }
+
+        private void buildCorners(float length) {
+            float l = box.left, t = box.top, r = box.right, b = box.bottom;
+            float diameter = 2 * cornerRadius;
+            corners.rewind();
+            corners.moveTo(l, t + length);
+            corners.arcTo(l, t, l + diameter, t + diameter, 180, 90, false);
+            corners.lineTo(l + length, t);
+
+            corners.moveTo(r - length, t);
+            corners.arcTo(r - diameter, t, r, t + diameter, 270, 90, false);
+            corners.lineTo(r, t + length);
+
+            corners.moveTo(r, b - length);
+            corners.arcTo(r - diameter, b - diameter, r, b, 0, 90, false);
+            corners.lineTo(r - length, b);
+
+            corners.moveTo(l + length, b);
+            corners.arcTo(l, b - diameter, l + diameter, b, 90, 90, false);
+            corners.lineTo(l, b - length);
         }
 
         void setRunning(boolean running) {
@@ -1634,65 +1699,50 @@ public final class MainActivity extends ComponentActivity {
 
         @Override
         protected void onDraw(Canvas canvas) {
-            float cornerRadius = dp(28);
-            path.reset();
-            path.addRoundRect(box, cornerRadius, cornerRadius, Path.Direction.CW);
-
-            // 外部深邃午夜靛蓝遮罩
+            if (scrimGradient == null) return;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(Color.WHITE);
+            paint.setShader(scrimGradient);
             canvas.save();
             canvas.clipOutPath(path);
-            canvas.drawColor(0x8A090F1D);
+            canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
             canvas.restore();
+            if (box.isEmpty()) return;
 
-            // 内部微光边框
+            if (scan != null) {
+                float y = box.top + box.height() * fraction;
+                canvas.save();
+                canvas.clipPath(path);
+                canvas.translate(0, y);
+
+                paint.setShader(movingDown ? scanVeilDown : scanVeilUp);
+                canvas.drawRect(box.left, movingDown ? -trailHeight : 0f,
+                    box.right, movingDown ? 0f : trailHeight, paint);
+
+                paint.setShader(scanLineGradient);
+                paint.setShadowLayer(dp(10), 0, 0, ACCENT_GLOW);
+                canvas.drawRoundRect(box.left + beamInset, -dp(1),
+                    box.right - beamInset, dp(1.2f), dp(2), dp(2), paint);
+                paint.clearShadowLayer();
+                canvas.restore();
+            }
+
             paint.setShader(null);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(dp(1));
             paint.setColor(0x4060A5FA);
             canvas.drawRoundRect(box, cornerRadius, cornerRadius, paint);
 
-            // 钴蓝渐变圆角折线角标
-            paint.setStrokeWidth(dp(3.5f));
             paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeWidth(dp(7));
+            paint.setColor(0xCC090F1D);
+            canvas.drawPath(corners, paint);
+
+            paint.setStrokeWidth(dp(4));
+            paint.setColor(Color.WHITE);
             paint.setShader(cornerGradient);
-            float r = dp(27), k = dp(40);
-            float l = box.left, t = box.top, right = box.right, b = box.bottom;
-            canvas.drawArc(l, t, l + r * 2, t + r * 2, 180, 90, false, paint);
-            canvas.drawLine(l, t + r, l, t + k, paint);
-            canvas.drawLine(l + r, t, l + k, t, paint);
-
-            canvas.drawArc(right - r * 2, t, right, t + r * 2, 270, 90, false, paint);
-            canvas.drawLine(right, t + r, right, t + k, paint);
-            canvas.drawLine(right - r, t, right - k, t, paint);
-
-            canvas.drawArc(l, b - r * 2, l + r * 2, b, 90, 90, false, paint);
-            canvas.drawLine(l, b - r, l, b - k, paint);
-            canvas.drawLine(l + r, b, l + k, b, paint);
-
-            canvas.drawArc(right - r * 2, b - r * 2, right, b, 0, 90, false, paint);
-            canvas.drawLine(right, b - r, right, b - k, paint);
-            canvas.drawLine(right - r, b, right - k, b, paint);
-
-            // 动态激光光带（带柔和拖尾光幕，限定在圆角取景窗内，零帧内分配）
-            if (scan != null) {
-                float y = t + box.height() * fraction;
-                canvas.save();
-                canvas.clipPath(path);
-                canvas.translate(0, y);
-
-                paint.setStyle(Paint.Style.FILL);
-                paint.setShader(movingDown ? scanVeilDown : scanVeilUp);
-                canvas.drawRect(l, movingDown ? -trailHeight : 0f, right, movingDown ? 0f : trailHeight, paint);
-
-                paint.setShader(scanLineGradient);
-                paint.setShadowLayer(dp(10), 0, 0, ACCENT_GLOW);
-                canvas.drawRoundRect(l + dp(14), -dp(1), right - dp(14), dp(1.2f), dp(2), dp(2), paint);
-                paint.clearShadowLayer();
-                paint.setShader(null);
-                canvas.restore();
-            } else {
-                paint.setShader(null);
-            }
+            canvas.drawPath(corners, paint);
+            paint.setShader(null);
         }
     }
 
