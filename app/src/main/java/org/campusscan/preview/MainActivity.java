@@ -488,6 +488,15 @@ public final class MainActivity extends ComponentActivity {
 
     private void finishUjingLookup(DeviceCode code, UjingResolveResult result) {
         if (isDestroyed() || isFinishing()) return;
+        if (result.outcome() == UjingResolveResult.Outcome.STAY_IN_SCANNER) {
+            paused = false;
+            returningFromTarget = false;
+            returnNotice = null;
+            recovery.setVisibility(View.GONE);
+            String brief = briefUjingMessage(result.message(), 48);
+            status.setText(brief.isEmpty() ? "该设备暂不可使用" : brief);
+            return;
+        }
         if (result.outcome() == UjingResolveResult.Outcome.AUTH_EXPIRED) {
             ujingAuth.clearSession();
             updateUjingChip();
@@ -512,15 +521,20 @@ public final class MainActivity extends ComponentActivity {
         if (result.outcome() == UjingResolveResult.Outcome.AUTH_EXPIRED) {
             returnNotice = "U净登录已失效，已打开原 App 扫一扫";
         } else {
-            String brief = fallbackReason == null ? "" : fallbackReason.replaceAll("[\\p{Cntrl}\\p{Z}]+", " ").trim();
-            if (brief.codePointCount(0, brief.length()) > 40) {
-                brief = brief.substring(0, brief.offsetByCodePoints(0, 39)) + "…";
-            }
+            String brief = briefUjingMessage(fallbackReason, 40);
             returnNotice = brief.isEmpty() ? "未能直达，已打开 U净扫一扫"
                 : "未能直达（" + brief + "），已打开 U净扫一扫";
         }
         status.setText(returnNotice);
         openScannerRoute(code);
+    }
+
+    private static String briefUjingMessage(String message, int maxCodePoints) {
+        String brief = message == null ? "" : message.replaceAll("[\\p{Cntrl}\\p{Z}]+", " ").trim();
+        if (brief.codePointCount(0, brief.length()) > maxCodePoints) {
+            return brief.substring(0, brief.offsetByCodePoints(0, maxCodePoints - 1)) + "…";
+        }
+        return brief;
     }
 
     private void openScannerRoute(DeviceCode code) {

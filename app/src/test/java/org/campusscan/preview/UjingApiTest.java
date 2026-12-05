@@ -1,6 +1,7 @@
 package org.campusscan.preview;
 
 import org.junit.Test;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -159,7 +160,15 @@ public class UjingApiTest {
             Map.of("code", 1001, "msg", "登录已失效，请重新登录"))).outcome());
     }
 
-    @Test public void networkAndBusinessFailuresFallBackWithoutExpiringSession() {
+    @Test public void networkFailureFallsBackWithoutExpiringSession() {
+        UjingResolveResult result = UjingApi.resolveWasherQr(TOKEN, RAW_QR, INSTALL_ID, request -> {
+            throw new IOException("connection failed");
+        });
+        assertEquals(FALLBACK, result.outcome());
+        assertEquals("暂时无法连接 U净，请稍后重试", result.message());
+    }
+
+    @Test public void malformedAndBusinessFailuresFallBackWithoutExpiringSession() {
         assertEquals(FALLBACK, UjingApi.parseResolve(new UjingApi.Response(200, null)).outcome());
         assertEquals(FALLBACK, UjingApi.parseResolve(new UjingApi.Response(502, null)).outcome());
         UjingResolveResult rejected = UjingApi.parseResolve(response(200,
@@ -206,20 +215,37 @@ public class UjingApiTest {
         assertEquals("该设备需要在 U净内同步", module5.message());
     }
 
-    @Test public void disabledOrdersUseSafeDetailOrFallBackBeforeProgramRouting() {
+    @Test public void disabledOrdersWithValidOrderIdOpenOrderDetail() {
         UjingResolveResult order = resolve(Map.of("deviceId", DEVICE, "moduleType", 5, "needSync", true,
             "createOrderEnabled", false, "orderId", "ORD_1"));
         assertEquals(DIRECT_LANDING, order.outcome());
         assertEquals("ujing://washer/orderDetail.js?orderId=ORD_1", order.landingUrl());
         DeviceIntents.validateUjingLanding(order.landingUrl());
-        UjingResolveResult invalidOrder = resolve(Map.of("deviceId", DEVICE, "createOrderEnabled", false,
+    }
+
+    @Test public void disabledOrdersWithInvalidOrderIdStayInScanner() {
+        UjingResolveResult result = resolve(Map.of("deviceId", DEVICE, "createOrderEnabled", false,
             "orderId", "ORD_1&other=2"));
-        assertEquals(FALLBACK, invalidOrder.outcome());
-        assertEquals("该设备暂不可下单", invalidOrder.message());
-        UjingResolveResult noOrder = resolve(Map.of("deviceId", DEVICE, "createOrderEnabled", false,
-            "reason", "设备维护中"));
-        assertEquals(FALLBACK, noOrder.outcome());
-        assertEquals("设备维护中", noOrder.message());
+        assertEquals(STAY_IN_SCANNER, result.outcome());
+        assertNull(result.landingUrl());
+        assertEquals("该设备暂不可使用", result.message());
+    }
+
+    @Test public void disabledOrdersWithoutOrderIdStayInScannerAndShowTrimmedReason() {
+        UjingResolveResult result = resolve(Map.of("deviceId", DEVICE, "createOrderEnabled", false,
+            "reason", "  此设备正在运行中，请使用其他设备  "));
+        assertEquals(STAY_IN_SCANNER, result.outcome());
+        assertNull(result.landingUrl());
+        assertEquals("此设备正在运行中，请使用其他设备", result.message());
+    }
+
+    @Test public void disabledOrdersWithEmptyReasonStayInScannerAndShowDefaultMessage() {
+        for (String reason : new String[]{"", " \t\n "}) {
+            UjingResolveResult result = resolve(Map.of("deviceId", DEVICE, "createOrderEnabled", false,
+                "reason", reason));
+            assertEquals(STAY_IN_SCANNER, result.outcome());
+            assertEquals("该设备暂不可使用", result.message());
+        }
     }
 
     @Test public void missingOrUnsafeDeviceDoesNotOpenAnyDirectLanding() {

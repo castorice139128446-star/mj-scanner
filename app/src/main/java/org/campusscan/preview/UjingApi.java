@@ -234,8 +234,8 @@ final class UjingApi {
             if (ORDER_ID.matcher(orderId).matches()) {
                 return UjingResolveResult.directLanding("ujing://washer/orderDetail.js?orderId=" + orderId);
             }
-            String reason = string(result, "reason");
-            return UjingResolveResult.fallback(reason.trim().isEmpty() ? "该设备暂不可下单" : reason);
+            String reason = string(result, "reason").trim();
+            return UjingResolveResult.stayInScanner(reason.isEmpty() ? "该设备暂不可使用" : reason);
         }
 
         if (moduleType == 1) {
