@@ -18,12 +18,13 @@ public final class DeviceIntents {
     private DeviceIntents() {}
 
     public static Intent forUjingLanding(String landingUrl) {
+        return new Intent(Intent.ACTION_VIEW, Uri.parse(ujingIndexUri(landingUrl)))
+            .setPackage("com.midea.vm.washer");
+    }
+
+    static String ujingIndexUri(String landingUrl) {
         validateUjingLanding(landingUrl);
-        return new Intent()
-            .setComponent(new ComponentName("com.midea.vm.washer",
-                "com.midea.vm.washer.ui.activity.OpenClickVivoActivity"))
-            .putExtra("landingURL", landingUrl)
-            .putExtra("showSplash", "0");
+        return "ujing://index?page=" + landingUrl.substring("ujing://".length());
     }
 
     static void validateUjingLanding(String landingUrl) {
