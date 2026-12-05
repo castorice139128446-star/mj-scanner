@@ -20,6 +20,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.CountDownTimer;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -34,10 +35,15 @@ import androidx.camera.core.*;
 import androidx.camera.core.Camera;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
+import androidx.core.content.FileProvider;
+import androidx.core.os.BundleCompat;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.mlkit.vision.barcode.*;
 import com.google.mlkit.vision.barcode.common.Barcode;
 import com.google.mlkit.vision.common.InputImage;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.*;
@@ -76,6 +82,11 @@ public final class MainActivity extends ComponentActivity {
     private static final String DEFAULT_FOCUS_HINT = "自动对焦 · 轻点对焦 · 双指缩放";
     private static final String UPDATE_PREFS = "mj_updates";
     private static final String KEY_IGNORED_VERSION = "ignored_version_code";
+    private static final String KEY_INSTALL_PERMISSION_UPDATE = "install_permission_update";
+    private static final String IN_APP_UPDATE_PREFIX = "mj-scanner-update-";
+    private static final String APK_MIME = "application/vnd.android.package-archive";
+    // Share a queue across Activity recreation so cleanup and downloads cannot race.
+    private static final Executor UPDATE_FILES = Executors.newSingleThreadExecutor();
 
     private enum Tone { IDLE, ACCENT, OK, WARN }
 
@@ -107,7 +118,8 @@ public final class MainActivity extends ComponentActivity {
     private String returnNotice;
     private UjingAuthStore ujingAuth;
     private SharedPreferences updatePrefs;
-    private AlertDialog ujingDialog, otherQrDialog, updateDialog;
+    private AlertDialog ujingDialog, otherQrDialog;
+    private UpdateDownloadDialog updateDialog;
     private UjingLoginForm ujingForm;
     private UpdateChecker.Result pendingUpdate;
     private boolean updateChecking;
@@ -117,8 +129,15 @@ public final class MainActivity extends ComponentActivity {
     private boolean starting, torch, returningFromTarget, askedPermission;
     private boolean ignoreTapForScale;
     private int focusGeneration;
-    private int currentVersionCode = 17;
-    private String currentVersionName = "1.1.1";
+    private int currentVersionCode = 18;
+    private String currentVersionName = "1.1.2";
+
+    private final ActivityResultLauncher<Intent> installPermissionLauncher = registerForActivityResult(
+        new ActivityResultContracts.StartActivityForResult(), ignored -> {
+            if (updateDialog != null && updateDialog.waitingForPermission) {
+                updateDialog.onPermissionReturned();
+            }
+        });
 
     private final ActivityResultLauncher<String> permission = registerForActivityResult(
         new ActivityResultContracts.RequestPermission(), granted -> {
@@ -155,6 +174,9 @@ public final class MainActivity extends ComponentActivity {
         ujingAuth = new UjingAuthStore(this);
         updatePrefs = getSharedPreferences(UPDATE_PREFS, MODE_PRIVATE);
         loadPackageVersion();
+        File updatesDir = new File(getCacheDir(), "updates");
+        int installedVersion = currentVersionCode;
+        UPDATE_FILES.execute(() -> clearStaleUpdates(updatesDir, installedVersion));
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setDecorFitsSystemWindows(false);
@@ -163,6 +185,16 @@ public final class MainActivity extends ComponentActivity {
         getWindow().setNavigationBarContrastEnforced(false);
 
         buildUi();
+        if (state != null) {
+            UpdateChecker.Result awaitingPermission = BundleCompat.getSerializable(
+                state, KEY_INSTALL_PERMISSION_UPDATE, UpdateChecker.Result.class);
+            if (awaitingPermission != null && awaitingPermission.latestVersionCode() > currentVersionCode) {
+                pendingUpdate = awaitingPermission;
+                refreshUpdateBadge(false);
+                showUpdateDialog(awaitingPermission);
+                if (updateDialog != null) updateDialog.showPermissionPrompt();
+            }
+        }
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera();
         }
@@ -516,8 +548,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void showUpdateDialog(UpdateChecker.Result update) {
-        if (isDestroyed() || isFinishing()) return;
-        if (updateDialog != null) updateDialog.dismiss();
+        if (isDestroyed() || isFinishing() || updateDialog != null) return;
         paused = true;
 
         LinearLayout content = dialogContainer();
@@ -548,43 +579,277 @@ public final class MainActivity extends ComponentActivity {
         notesLp.bottomMargin = dp(16);
         content.addView(notesView, notesLp);
 
-        AlertDialog dialog = createStyledDialog(content, LINE_STRONG);
-        updateDialog = dialog;
-
-        LinearLayout actions = new LinearLayout(this);
-        content.addView(actions, new LinearLayout.LayoutParams(-1, -2));
-        Button later = secondaryButton("稍后再说");
-        Button download = primaryButton("立即下载更新");
-        addAction(actions, later, 48);
-        addAction(actions, download, 48);
-
-        later.setOnClickListener(v -> {
-            updatePrefs.edit().putInt(KEY_IGNORED_VERSION, update.latestVersionCode()).apply();
-            dialog.dismiss();
-        });
-        download.setOnClickListener(v -> {
-            openUpdateDownload(update);
-            dialog.dismiss();
-        });
-
-        dialog.setOnDismissListener(ignored -> {
-            if (updateDialog != dialog) return;
-            updateDialog = null;
-            if (!returningFromTarget) {
-                paused = false;
-            }
-        });
-        dialog.show();
+        updateDialog = new UpdateDownloadDialog(update, content);
+        updateDialog.dialog.show();
     }
 
-    private void openUpdateDownload(UpdateChecker.Result update) {
+    private static void clearStaleUpdates(File directory, int installedVersion) {
+        File[] files = directory.listFiles();
+        if (files == null) return;
+        long cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(1);
+        for (File file : files) {
+            if (!file.isFile()) continue;
+            String name = file.getName();
+            if (name.endsWith(".part") || name.equals(IN_APP_UPDATE_PREFIX + installedVersion + ".apk")
+                    || file.lastModified() < cutoff) {
+                try {
+                    Files.deleteIfExists(file.toPath());
+                } catch (IOException ignored) {
+                    // Cache cleanup must not interrupt update checks.
+                }
+            }
+        }
+    }
+
+    private final class UpdateDownloadDialog {
+        private final UpdateChecker.Result update;
+        private final AlertDialog dialog;
+        private final LinearLayout progressPanel;
+        private final ProgressBar progressBar;
+        private final TextView message;
+        private final Button later, download, browser;
+        private AtomicBoolean cancellation;
+        private boolean waitingForPermission;
+        private File readyApk;
+
+        UpdateDownloadDialog(UpdateChecker.Result update, LinearLayout content) {
+            this.update = update;
+            progressPanel = new LinearLayout(MainActivity.this);
+            progressPanel.setOrientation(LinearLayout.VERTICAL);
+            progressPanel.setPadding(dp(4), 0, dp(4), dp(12));
+            progressPanel.setVisibility(View.GONE);
+            content.addView(progressPanel, new LinearLayout.LayoutParams(-1, -2));
+
+            progressBar = new ProgressBar(MainActivity.this, null, android.R.attr.progressBarStyleHorizontal);
+            progressBar.setProgressTintList(ColorStateList.valueOf(ACCENT));
+            progressBar.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
+            progressBar.setProgressBackgroundTintList(ColorStateList.valueOf(LINE));
+            progressBar.setMax(100);
+            progressBar.setVisibility(View.GONE);
+            progressPanel.addView(progressBar, new LinearLayout.LayoutParams(-1, dp(8)));
+
+            message = text("", 13, FG_2);
+            message.setPadding(0, dp(6), 0, 0);
+            message.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            progressPanel.addView(message, new LinearLayout.LayoutParams(-1, -2));
+
+            LinearLayout actions = new LinearLayout(MainActivity.this);
+            content.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+            later = secondaryButton(getString(R.string.update_later));
+            download = primaryButton("立即下载更新");
+            addAction(actions, later, 48);
+            addAction(actions, download, 48);
+
+            browser = tintedButton("改用浏览器下载", Color.TRANSPARENT, ACCENT_LIGHT, 0);
+            browser.setVisibility(View.GONE);
+            content.addView(browser, new LinearLayout.LayoutParams(-1, dp(48)));
+            dialog = createStyledDialog(content, LINE_STRONG);
+
+            later.setOnClickListener(v -> {
+                if (cancellation == null) {
+                    updatePrefs.edit().putInt(KEY_IGNORED_VERSION, update.latestVersionCode()).apply();
+                }
+                cancelDownload();
+                dialog.dismiss();
+            });
+            download.setOnClickListener(v -> requestInstallPermission());
+            browser.setOnClickListener(v -> {
+                if (openUpdateDownload(update)) {
+                    dialog.dismiss();
+                } else {
+                    showMessage("未能打开浏览器，请手动访问 laodakebiao.top", true);
+                }
+            });
+            dialog.setOnDismissListener(ignored -> {
+                waitingForPermission = false;
+                cancelDownload();
+                if (updateDialog != this) return;
+                updateDialog = null;
+                if (!returningFromTarget) paused = false;
+            });
+        }
+
+        private void requestInstallPermission() {
+            if (getPackageManager().canRequestPackageInstalls()) {
+                startDownload();
+                return;
+            }
+            showPermissionPrompt();
+            Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.fromParts("package", getPackageName(), null));
+            try {
+                installPermissionLauncher.launch(intent);
+            } catch (ActivityNotFoundException | SecurityException ex) {
+                waitingForPermission = false;
+                showError("无法打开安装权限设置，请在系统设置中开启后重试", true);
+            }
+        }
+
+        private void showPermissionPrompt() {
+            waitingForPermission = true;
+            dialog.setCancelable(false);
+            later.setEnabled(false);
+            download.setEnabled(false);
+            browser.setVisibility(View.GONE);
+            showMessage("请先开启「允许来自此来源的应用」，授权后返回将自动开始下载", false);
+        }
+
+        private void onPermissionReturned() {
+            waitingForPermission = false;
+            if (getPackageManager().canRequestPackageInstalls()) {
+                startDownload();
+            } else {
+                showError("未开启安装未知应用权限，请开启后重试", false);
+            }
+        }
+
+        private void startDownload() {
+            if (update.assetSha256().isEmpty()) {
+                showError("更新清单缺少有效的安装包校验值，请改用浏览器下载", true);
+                return;
+            }
+            AtomicBoolean token = new AtomicBoolean();
+            cancellation = token;
+            dialog.setCancelable(false);
+            later.setEnabled(true);
+            later.setText(R.string.update_cancel_download);
+            download.setEnabled(false);
+            download.setText(R.string.update_downloading);
+            browser.setVisibility(View.GONE);
+            progressBar.setVisibility(View.VISIBLE);
+            progressBar.setIndeterminate(true);
+            showMessage("正在连接下载服务器…", false);
+
+            File apk = new File(new File(getCacheDir(), "updates"),
+                IN_APP_UPDATE_PREFIX + update.latestVersionCode() + ".apk");
+            UPDATE_FILES.execute(() -> downloadUpdate(apk, token));
+        }
+
+        private void downloadUpdate(File apk, AtomicBoolean token) {
+            UpdateChecker.DownloadResult result = UpdateChecker.downloadApk(
+                UpdateChecker.candidateDownloadUrls(update), update.assetSha256(), update.assetSize(),
+                apk, currentVersionName, token, new UpdateChecker.ProgressListener() {
+                    private long lastPaintAt;
+
+                    @Override
+                    public void onProgress(long downloadedBytes, long totalBytes) {
+                        long now = SystemClock.elapsedRealtime();
+                        if (downloadedBytes > 0 && downloadedBytes != totalBytes && now - lastPaintAt < 120) return;
+                        lastPaintAt = now;
+                        runOnUiThread(() -> {
+                            if (isActive(token)) showProgress(downloadedBytes, totalBytes);
+                        });
+                    }
+
+                    @Override
+                    public void onVerifying() {
+                        runOnUiThread(() -> {
+                            if (!isActive(token)) return;
+                            progressBar.setIndeterminate(true);
+                            showMessage("正在校验安装包…", false);
+                        });
+                    }
+                });
+
+            String error = result.errorMessage();
+            if (result.status() == UpdateChecker.DownloadStatus.SUCCESS && !token.get()) {
+                PackageInfo archive = getPackageManager().getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+                if (archive == null || !getPackageName().equals(archive.packageName)
+                        || archive.getLongVersionCode() != update.latestVersionCode()) {
+                    error = "安装包与更新版本不匹配，请重试";
+                    try {
+                        Files.deleteIfExists(apk.toPath());
+                    } catch (IOException ignored) {
+                        // The installer never receives an invalid archive.
+                    }
+                }
+            }
+            String failure = error;
+            runOnUiThread(() -> {
+                if (!isActive(token)) return;
+                if (!failure.isEmpty()) {
+                    showError(failure, true);
+                } else if (result.status() == UpdateChecker.DownloadStatus.SUCCESS) {
+                    readyApk = apk;
+                    installWhenForeground();
+                }
+            });
+        }
+
+        private boolean isActive(AtomicBoolean token) {
+            return updateDialog == this && cancellation == token && !token.get()
+                && !isDestroyed() && !isFinishing();
+        }
+
+        private void showProgress(long downloaded, long total) {
+            if (downloaded == 0) {
+                progressBar.setIndeterminate(true);
+                showMessage("正在连接下载服务器…", false);
+            } else if (total <= 0) {
+                progressBar.setIndeterminate(true);
+                showMessage("正在下载更新… " + UpdateChecker.formatSize(downloaded), false);
+            } else {
+                int percent = (int) Math.min(100, downloaded * 100 / total);
+                progressBar.setIndeterminate(false);
+                progressBar.setProgress(percent);
+                showMessage(String.format(Locale.US, "正在下载更新… %d%% · %.1f / %.1f MB",
+                    percent, downloaded / (1024.0 * 1024), total / (1024.0 * 1024)), false);
+            }
+        }
+
+        private void installWhenForeground() {
+            if (readyApk == null || !foreground || cancellation == null || !isActive(cancellation)) return;
+            if (!getPackageManager().canRequestPackageInstalls()) {
+                showError("未开启安装未知应用权限，请开启后重试", true);
+                return;
+            }
+            try {
+                Uri uri = FileProvider.getUriForFile(MainActivity.this, getPackageName() + ".fileprovider", readyApk);
+                Intent intent = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, APK_MIME)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                returningFromTarget = true;
+                startActivity(intent);
+                setStatus("已准备安装 v" + update.latestVersion(), Tone.OK);
+                dialog.dismiss();
+            } catch (ActivityNotFoundException | SecurityException | IllegalArgumentException ex) {
+                returningFromTarget = false;
+                showError("无法打开系统安装器，请重试", true);
+            }
+        }
+
+        private void cancelDownload() {
+            if (cancellation != null) cancellation.set(true);
+            readyApk = null;
+        }
+
+        private void showError(String error, boolean allowBrowser) {
+            cancelDownload();
+            cancellation = null;
+            dialog.setCancelable(true);
+            progressBar.setVisibility(View.GONE);
+            later.setEnabled(true);
+            later.setText(R.string.update_later);
+            download.setEnabled(true);
+            download.setText(R.string.update_retry_download);
+            browser.setVisibility(allowBrowser ? View.VISIBLE : View.GONE);
+            showMessage(error, true);
+        }
+
+        private void showMessage(String value, boolean warning) {
+            progressPanel.setVisibility(View.VISIBLE);
+            message.setTextColor(warning ? AMBER_BRIGHT : FG_2);
+            message.setText(value);
+        }
+    }
+
+    private boolean openUpdateDownload(UpdateChecker.Result update) {
         String primary = update.downloadUrl();
         String fallback = update.pageUrl();
         if (launchBrowserUrl(primary) || (!primary.equals(fallback) && launchBrowserUrl(fallback))) {
             setStatus("已打开浏览器下载 v" + update.latestVersion(), Tone.ACCENT);
-        } else {
-            setStatus("未能打开浏览器，请手动访问 laodakebiao.top", Tone.WARN);
+            return true;
         }
+        return false;
     }
 
     private boolean launchBrowserUrl(String url) {
@@ -1363,6 +1628,7 @@ public final class MainActivity extends ComponentActivity {
                 setFocusHint(DEFAULT_FOCUS_HINT, Tone.IDLE);
             }
         }
+        if (updateDialog != null) updateDialog.installWhenForeground();
     }
 
     @Override
@@ -1385,13 +1651,19 @@ public final class MainActivity extends ComponentActivity {
         super.onSaveInstanceState(state);
         state.putBoolean("askedCamera", askedPermission);
         state.putLong("captchaReadyAt", captchaReadyAt);
+        if (updateDialog != null && updateDialog.waitingForPermission) {
+            state.putSerializable(KEY_INSTALL_PERMISSION_UPDATE, updateDialog.update);
+        }
     }
 
     @Override
     public void onDestroy() {
         if (otherQrDialog != null) otherQrDialog.dismiss();
         if (ujingDialog != null) ujingDialog.dismiss();
-        if (updateDialog != null) updateDialog.dismiss();
+        if (updateDialog != null) {
+            updateDialog.cancelDownload();
+            updateDialog.dialog.dismiss();
+        }
         ujingExecutor.shutdownNow();
         updateExecutor.shutdownNow();
         if (provider != null) provider.unbindAll();
