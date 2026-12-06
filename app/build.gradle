@@ -9,8 +9,8 @@ android {
         applicationId 'org.campusscan.preview'
         minSdk 31
         targetSdk 36
-        versionCode 18
-        versionName '1.1.2'
+        versionCode 19
+        versionName '1.1.3'
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     signingConfigs {
@@ -69,4 +69,5 @@ dependencies {
         implementation 'androidx.collection:collection:1.5.0'
     }
     testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.18.1'
 }

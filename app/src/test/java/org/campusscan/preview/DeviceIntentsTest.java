@@ -1,12 +1,61 @@
 package org.campusscan.preview;
 
+import android.content.ComponentName;
+import android.content.Intent;
+import android.net.Uri;
+import android.nfc.NdefMessage;
+import android.nfc.NfcAdapter;
+import android.os.Parcelable;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
+
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 34, manifest = Config.NONE)
 public class DeviceIntentsTest {
     private static final String ALIPAY_SCAN_ROUTE =
         "alipays://platformapi/startapp?appId=10000007&actionType=route&qrcode=";
+    private static final String XIAOLIAN_CODE = "https://www.xiaolianhb.com/ad/xn12345";
+
+    @Test public void nfcHardwarePreservesTheExplicitNdefRoute() {
+        DeviceCode code = DeviceCode.parse(XIAOLIAN_CODE);
+        assertNdefRoute(DeviceIntents.forCode(code, null, true));
+        assertNdefRoute(DeviceIntents.forCode(code, null));
+    }
+
+    @Test public void noNfcHardwareUsesThePackageScopedHomeRoute() {
+        DeviceCode code = DeviceCode.parse(XIAOLIAN_CODE);
+        assertHomeRoute(DeviceIntents.forCode(code, null, false));
+        assertHomeRoute(DeviceIntents.forXiaolianHome(null));
+    }
+
+    private static void assertNdefRoute(Intent intent) {
+        assertEquals(NfcAdapter.ACTION_NDEF_DISCOVERED, intent.getAction());
+        assertEquals(new ComponentName("com.xiaolian.prometheus",
+            "com.xiaolian.confidential_module.ui.nfc.NFCActivity"), intent.getComponent());
+        assertEquals(Uri.parse(XIAOLIAN_CODE), intent.getData());
+        Parcelable[] messages = intent.getParcelableArrayExtra(NfcAdapter.EXTRA_NDEF_MESSAGES, Parcelable.class);
+        assertNotNull(messages);
+        assertEquals(1, messages.length);
+        NdefMessage message = (NdefMessage) messages[0];
+        assertEquals(1, message.getRecords().length);
+        assertEquals(Uri.parse(XIAOLIAN_CODE), message.getRecords()[0].toUri());
+    }
+
+    private static void assertHomeRoute(Intent intent) {
+        assertEquals(Intent.ACTION_VIEW, intent.getAction());
+        assertEquals("xiaolian://com.xiaolian.prometheus/home", intent.getDataString());
+        assertEquals("com.xiaolian.prometheus", intent.getPackage());
+        assertEquals(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP, intent.getFlags());
+        assertNull(intent.getComponent());
+        assertNull(intent.getParcelableArrayExtra(NfcAdapter.EXTRA_NDEF_MESSAGES, Parcelable.class));
+    }
 
     @Test public void buildsAlipayRouteForVendingMachineQr() {
         assertEquals(ALIPAY_SCAN_ROUTE + "https%3A%2F%2Fljlapp.cofco.com%2Fstore%2F%23%2Fbox%2FZS82926091033H%2F1",

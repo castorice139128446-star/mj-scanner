@@ -16,6 +16,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
+import android.nfc.NfcAdapter;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.CountDownTimer;
@@ -129,8 +130,8 @@ public final class MainActivity extends ComponentActivity {
     private boolean starting, torch, returningFromTarget, askedPermission;
     private boolean ignoreTapForScale;
     private int focusGeneration;
-    private int currentVersionCode = 18;
-    private String currentVersionName = "1.1.2";
+    private int currentVersionCode = 19;
+    private String currentVersionName = "1.1.3";
 
     private final ActivityResultLauncher<Intent> installPermissionLauncher = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), ignored -> {
@@ -1503,11 +1504,10 @@ public final class MainActivity extends ComponentActivity {
             });
             return;
         }
-        setStatus(switch (code.service) {
-            case PANGGUAI -> "正在打开支付宝…";
-            case XIAOLIAN -> "正在打开智慧笑联…";
-            case UJING -> "正在打开 U净扫一扫…";
-        }, Tone.ACCENT);
+        if (code.service != DeviceCode.Service.XIAOLIAN) {
+            setStatus(code.service == DeviceCode.Service.PANGGUAI ? "正在打开支付宝…" : "正在打开 U净扫一扫…",
+                Tone.ACCENT);
+        }
         openScannerRoute(code);
     }
 
@@ -1562,27 +1562,58 @@ public final class MainActivity extends ComponentActivity {
         return brief;
     }
 
+    private boolean hasNfcHardware() {
+        return getPackageManager().hasSystemFeature(PackageManager.FEATURE_NFC)
+            && NfcAdapter.getDefaultAdapter(this) != null;
+    }
+
     private void openScannerRoute(DeviceCode code) {
         returningFromTarget = true;
+        PackageManager packages = getPackageManager();
+        boolean opened = code.service == DeviceCode.Service.XIAOLIAN
+            ? openXiaolian(code, packages) : tryStartScannerRoute(DeviceIntents.forCode(code, packages));
+        if (opened) return;
+        returningFromTarget = false;
+        returnNotice = null;
+        paused = false;
+        recovery.setVisibility(View.VISIBLE);
+        setStatus(switch (code.service) {
+            case PANGGUAI -> "未能打开支付宝，请检查安装状态";
+            case XIAOLIAN -> "未能打开智慧笑联，请检查安装状态";
+            case UJING -> "未能打开 U净，请检查安装状态";
+        }, Tone.WARN);
+    }
+
+    private boolean openXiaolian(DeviceCode code, PackageManager packages) {
+        if (hasNfcHardware()) {
+            setStatus("正在打开智慧笑联…", Tone.ACCENT);
+            if (tryStartScannerRoute(DeviceIntents.forCode(code, packages, true))) return true;
+            setStatus("NFC 入口不可用，正在打开智慧笑联首页…", Tone.ACCENT);
+            returnNotice = "NFC 入口不可用，已打开智慧笑联首页";
+        } else {
+            setStatus("本机无 NFC，正在打开智慧笑联首页…", Tone.ACCENT);
+            returnNotice = "本机无 NFC，已打开智慧笑联首页";
+        }
+        Intent home = DeviceIntents.forXiaolianHome(packages);
+        if (tryStartScannerRoute(home)) return true;
+        if (!Intent.ACTION_VIEW.equals(home.getAction())) return false;
+        Intent launch = packages.getLaunchIntentForPackage(DeviceIntents.XIAOLIAN_PACKAGE);
+        return launch != null && tryStartScannerRoute(launch);
+    }
+
+    private boolean tryStartScannerRoute(Intent route) {
         try {
-            startActivity(DeviceIntents.forCode(code, getPackageManager()));
+            startActivity(route);
+            return true;
         } catch (ActivityNotFoundException | SecurityException ex) {
-            returningFromTarget = false;
-            returnNotice = null;
-            paused = false;
-            recovery.setVisibility(View.VISIBLE);
-            setStatus(switch (code.service) {
-                case PANGGUAI -> "未能打开支付宝，请检查安装状态";
-                case XIAOLIAN -> "未能打开智慧笑联，可重试或打开原应用";
-                case UJING -> "未能打开 U净，请检查安装状态";
-            }, Tone.WARN);
+            return false;
         }
     }
 
     private void openOfficial(DeviceCode code) {
         String pkg = switch (code.service) {
             case PANGGUAI -> "com.qiekj.user";
-            case XIAOLIAN -> "com.xiaolian.prometheus";
+            case XIAOLIAN -> DeviceIntents.XIAOLIAN_PACKAGE;
             case UJING -> "com.midea.vm.washer";
         };
         Intent intent = getPackageManager().getLaunchIntentForPackage(pkg);
