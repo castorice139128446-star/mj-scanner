@@ -12,9 +12,11 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 34, manifest = Config.NONE)
@@ -22,6 +24,36 @@ public class DeviceIntentsTest {
     private static final String ALIPAY_SCAN_ROUTE =
         "alipays://platformapi/startapp?appId=10000007&actionType=route&qrcode=";
     private static final String XIAOLIAN_CODE = "https://www.xiaolianhb.com/ad/xn12345";
+
+    @Test public void opensOnlyBrowsableWebIntentsWithoutAnExplicitTarget() {
+        String prefix = "https://example.com/";
+        for (String url : new String[]{"http://example.com", "HTTPS://example.com:443/a%20b?q=1#top",
+                prefix + "x".repeat(2048 - prefix.length())}) {
+            assertTrue(DeviceIntents.isWebUrl(url));
+            Intent intent = DeviceIntents.forWebUrl(url);
+            assertEquals(Intent.ACTION_VIEW, intent.getAction());
+            assertEquals(url, intent.getDataString());
+            assertTrue(intent.hasCategory(Intent.CATEGORY_BROWSABLE));
+            assertNull(intent.getPackage());
+            assertNull(intent.getComponent());
+        }
+    }
+
+    @Test public void rejectsUnsafeSchemesMissingHostsWhitespaceAndOversizedWebUrls() {
+        for (String raw : new String[]{null, "", "  ", "javascript:alert(1)", "file:///tmp/example",
+                "intent://example.com", "data:text/plain,hello", "//example.com", "https:///path",
+                "http:example.com", "http://", "http://example.com/%zz", "https://example.com/a b",
+                "https://example.com/\na", "https://example.com/\t", "https://example.com/\u007f",
+                "https://example.com/" + "x".repeat(2029)}) {
+            assertFalse(String.valueOf(raw), DeviceIntents.isWebUrl(raw));
+            assertEquals("不支持的网页链接", assertThrows(IllegalArgumentException.class,
+                () -> DeviceIntents.forWebUrl(raw)).getMessage());
+        }
+    }
+
+    @Test public void missingPackageManagerCannotLaunchPangguai() {
+        assertNull(DeviceIntents.forPangguaiApp(null));
+    }
 
     @Test public void nfcHardwarePreservesTheExplicitNdefRoute() {
         DeviceCode code = DeviceCode.parse(XIAOLIAN_CODE);

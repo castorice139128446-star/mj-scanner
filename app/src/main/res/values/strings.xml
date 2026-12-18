@@ -9,4 +9,5 @@
     <string name="update_cancel_download">取消下载</string>
     <string name="update_downloading">下载中…</string>
     <string name="update_retry_download">重试下载</string>
+    <string name="records_count_pill">%1$d 条</string>
 </resources>

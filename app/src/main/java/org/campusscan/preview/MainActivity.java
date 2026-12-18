@@ -3,7 +3,10 @@ package org.campusscan.preview;
 import android.Manifest;
 import android.animation.ValueAnimator;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -11,10 +14,12 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.*;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.media.Image;
 import android.net.Uri;
 import android.nfc.NfcAdapter;
 import android.os.Build;
@@ -37,8 +42,10 @@ import androidx.camera.core.Camera;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
 import androidx.core.content.FileProvider;
+import androidx.core.content.IntentCompat;
 import androidx.core.os.BundleCompat;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.android.gms.tasks.Task;
 import com.google.mlkit.vision.barcode.*;
 import com.google.mlkit.vision.barcode.common.Barcode;
 import com.google.mlkit.vision.common.InputImage;
@@ -80,7 +87,8 @@ public final class MainActivity extends ComponentActivity {
     private static final int LINE = 0xFF243352;
     private static final int LINE_STRONG = 0xFF334973;
 
-    private static final String DEFAULT_FOCUS_HINT = "自动对焦 · 轻点对焦 · 双指缩放";
+    private static final String DEFAULT_FOCUS_HINT = "自动对焦 · 轻点对焦 · 双击缩放";
+    private static final String DARK_FOCUS_HINT = "光线较暗，可点右下角开灯";
     private static final String UPDATE_PREFS = "mj_updates";
     private static final String KEY_IGNORED_VERSION = "ignored_version_code";
     private static final String KEY_INSTALL_PERMISSION_UPDATE = "install_permission_update";
@@ -98,13 +106,17 @@ public final class MainActivity extends ComponentActivity {
     private final BarcodeScanner scanner = BarcodeScanning.getClient(
         new BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build());
     private final ScanGate gate = new ScanGate();
+    private volatile FrameLuma.DarkDetector darkDetector = new FrameLuma.DarkDetector();
 
+    private FrameLayout rootView;
     private PreviewView preview;
     private FinderView finder;
     private FocusView focusView;
-    private TextView status, focusHint;
+    private LinearLayout scanHintRow;
+    private TextView status, focusHint, zoomPill;
     private View statusDot;
-    private IconButton cameraButton, torchButton;
+    private IconButton cameraButton;
+    private DockTile recordsTile, torchTile;
     private LinearLayout recovery, ujingChip;
     private TextView ujingChipText;
     private View ujingChipDot;
@@ -118,20 +130,26 @@ public final class MainActivity extends ComponentActivity {
     private String recoveryRaw;
     private String returnNotice;
     private UjingAuthStore ujingAuth;
+    private ScanRecordStore recordStore;
     private SharedPreferences updatePrefs;
-    private AlertDialog ujingDialog, otherQrDialog;
+    private AlertDialog ujingDialog, otherQrDialog, renameDialog, clearRecordsDialog;
+    private RecordsSheet recordsSheet;
     private UpdateDownloadDialog updateDialog;
     private UjingLoginForm ujingForm;
     private UpdateChecker.Result pendingUpdate;
     private boolean updateChecking;
     private boolean captchaInFlight;
     private long captchaReadyAt;
-    private volatile boolean paused, foreground;
-    private boolean starting, torch, returningFromTarget, askedPermission;
+    private volatile boolean paused, foreground, hasFlashUnit, darkEnvironment;
+    private volatile boolean torch;
+    private boolean starting, returningFromTarget, askedPermission;
+    private int photoGeneration;
     private boolean ignoreTapForScale;
+    private boolean focusHintBusy;
     private int focusGeneration;
-    private int currentVersionCode = 19;
-    private String currentVersionName = "1.1.3";
+    private int bottomSystemInset;
+    private int currentVersionCode = 20;
+    private String currentVersionName = "1.2.0";
 
     private final ActivityResultLauncher<Intent> installPermissionLauncher = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), ignored -> {
@@ -157,14 +175,7 @@ public final class MainActivity extends ComponentActivity {
                 paused = false;
                 return;
             }
-            paused = true;
-            recovery.setVisibility(View.GONE);
-            try {
-                scanPhoto(InputImage.fromFilePath(this, uri));
-            } catch (Exception ex) {
-                paused = false;
-                setStatus("图片无法读取，请换一张照片", Tone.WARN);
-            }
+            scanPhoto(uri, "图片无法读取，请换一张照片");
         });
 
     @Override
@@ -173,6 +184,7 @@ public final class MainActivity extends ComponentActivity {
         askedPermission = state != null && state.getBoolean("askedCamera");
         captchaReadyAt = state == null ? 0 : state.getLong("captchaReadyAt");
         ujingAuth = new UjingAuthStore(this);
+        recordStore = new ScanRecordStore(this);
         updatePrefs = getSharedPreferences(UPDATE_PREFS, MODE_PRIVATE);
         loadPackageVersion();
         File updatesDir = new File(getCacheDir(), "updates");
@@ -199,7 +211,48 @@ public final class MainActivity extends ComponentActivity {
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera();
         }
+        if (state == null) handleIncomingShare(getIntent());
         checkForUpdates(false);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingShare(intent);
+    }
+
+    private void handleIncomingShare(Intent intent) {
+        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
+        String type = intent.getType();
+        if (type == null || !type.startsWith("image/")) return;
+        Uri uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri.class);
+        if (uri == null && intent.getClipData() != null && intent.getClipData().getItemCount() > 0) {
+            uri = intent.getClipData().getItemAt(0).getUri();
+        }
+        // Consume once so configuration changes never re-trigger the same shared image.
+        intent.setAction(Intent.ACTION_MAIN);
+        intent.removeExtra(Intent.EXTRA_STREAM);
+        intent.setClipData(null);
+        if (uri == null) return;
+        dismissBlockingDialogs();
+        returningFromTarget = false;
+        returnNotice = null;
+        scanPhoto(uri, "分享的图片无法读取，请重试");
+    }
+
+    private void dismissBlockingDialogs() {
+        // Dismiss callbacks are posted. They must not resume live scanning over the next request.
+        if (recordsSheet != null) recordsSheet.dismiss();
+        recordsSheet = null;
+        if (otherQrDialog != null) otherQrDialog.dismiss();
+        otherQrDialog = null;
+        if (ujingDialog != null) ujingDialog.dismiss();
+        ujingDialog = null;
+        if (ujingForm != null) ujingForm.cancelTimer();
+        ujingForm = null;
+        if (renameDialog != null) renameDialog.dismiss();
+        if (clearRecordsDialog != null) clearRecordsDialog.dismiss();
     }
 
     private void loadPackageVersion() {
@@ -216,6 +269,7 @@ public final class MainActivity extends ComponentActivity {
 
     private void buildUi() {
         FrameLayout root = new FrameLayout(this);
+        rootView = root;
         root.setBackground(new GradientDrawable(
             GradientDrawable.Orientation.TL_BR, new int[]{BG, BG_ALT, BG}));
         setContentView(root);
@@ -223,7 +277,7 @@ public final class MainActivity extends ComponentActivity {
         preview = new PreviewView(this);
         preview.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
         preview.setScaleType(PreviewView.ScaleType.FILL_CENTER);
-        preview.setContentDescription("相机取景画面，轻点可对焦，双指可缩放");
+        preview.setContentDescription("相机取景画面，轻点可对焦，双击或双指可缩放");
         root.addView(preview, new FrameLayout.LayoutParams(-1, -1));
 
         finder = new FinderView(this);
@@ -234,6 +288,7 @@ public final class MainActivity extends ComponentActivity {
         root.addView(safe, new FrameLayout.LayoutParams(-1, -1));
         safe.setOnApplyWindowInsetsListener((v, insets) -> {
             Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            bottomSystemInset = bars.bottom;
             safe.setPadding(bars.left, bars.top, bars.right, bars.bottom);
             return insets;
         });
@@ -297,20 +352,41 @@ public final class MainActivity extends ComponentActivity {
         scanArea.addView(cameraButton, cp);
         cameraButton.setOnClickListener(v -> requestCamera());
 
-        focusHint = text("允许相机权限，开始扫码", 12, FG_2);
+        // 取景框下方：提示胶囊 + 单手一键 1×/2× 变焦胶囊
+        scanHintRow = new LinearLayout(this);
+        scanHintRow.setOrientation(LinearLayout.HORIZONTAL);
+        scanHintRow.setGravity(Gravity.CENTER);
+        FrameLayout.LayoutParams fh = new FrameLayout.LayoutParams(
+            -2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        fh.setMargins(dp(16), 0, dp(16), 0);
+        scanArea.addView(scanHintRow, fh);
+
+        focusHint = text("允许相机权限，开始扫码", 11.5f, FG_2);
         focusHint.setGravity(Gravity.CENTER);
-        focusHint.setPadding(dp(14), dp(6), dp(14), dp(6));
+        focusHint.setPadding(dp(13), dp(6), dp(13), dp(6));
         focusHint.setSingleLine(true);
         focusHint.setEllipsize(TextUtils.TruncateAt.END);
         focusHint.setBackground(shape(0xB80B1222, 999, 0x3394A3B8));
-        FrameLayout.LayoutParams fh = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        fh.setMargins(dp(20), 0, dp(20), 0);
-        scanArea.addView(focusHint, fh);
+        scanHintRow.addView(focusHint, new LinearLayout.LayoutParams(-2, -2));
+
+        zoomPill = text("1×", 11.5f, ACCENT_LIGHT);
+        zoomPill.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        zoomPill.setGravity(Gravity.CENTER);
+        zoomPill.setPadding(dp(12), dp(6), dp(12), dp(6));
+        zoomPill.setMinWidth(dp(44));
+        zoomPill.setBackground(ripplePill(0xCC14213B, 0x663B7CF6));
+        zoomPill.setContentDescription("单手切换缩放倍率");
+        zoomPill.setVisibility(View.GONE);
+        zoomPill.setOnClickListener(v -> toggleQuickZoom());
+        LinearLayout.LayoutParams zp = new LinearLayout.LayoutParams(-2, -2);
+        zp.leftMargin = dp(8);
+        scanHintRow.addView(zoomPill, zp);
+
         scanArea.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             int top = safe.getTop() + t;
             finder.setScanBounds(safe.getLeft() + l, top, safe.getLeft() + r, safe.getTop() + b);
             if (finder.box.isEmpty()) return;
-            setScanControlTop(focusHint, Math.round(finder.box.bottom - top) + dp(16));
+            setScanControlTop(scanHintRow, Math.round(finder.box.bottom - top) + dp(14));
             setScanControlTop(cameraButton, Math.round(finder.box.centerY() - top) - dp(26));
         });
 
@@ -318,7 +394,7 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER_HORIZONTAL);
-        card.setPadding(dp(16), dp(18), dp(16), dp(15));
+        card.setPadding(dp(14), dp(17), dp(14), dp(14));
         card.setBackground(shape(SURFACE, 28, 0xFF283A5C));
         LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(-1, -2);
         cardParams.setMargins(dp(16), dp(6), dp(16), 0);
@@ -338,23 +414,28 @@ public final class MainActivity extends ComponentActivity {
         statusRow.addView(status, new LinearLayout.LayoutParams(-2, -2));
         card.addView(statusRow, new LinearLayout.LayoutParams(-1, -2));
 
-        // 校园服务标识条（与 laoda-site 圆点芯片一致）
+        // 校园服务快捷芯片条（三个芯片均可点击）
         LinearLayout providers = new LinearLayout(this);
         providers.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(-1, -2);
-        pp.setMargins(0, dp(13), 0, dp(16));
+        pp.setMargins(0, dp(12), 0, dp(14));
         card.addView(providers, pp);
 
-        providers.addView(serviceChip("胖乖生活", SKY_DOT), chipMargins());
-        providers.addView(serviceChip("智慧笑联", INDIGO_DOT), chipMargins());
+        LinearLayout pangguaiChip = serviceChip("胖乖生活 ›", SKY_DOT, "打开胖乖生活");
+        pangguaiChip.setOnClickListener(v -> openPangguaiShortcut());
+        providers.addView(pangguaiChip, chipMargins());
+
+        LinearLayout xiaolianChip = serviceChip("智慧笑联 ›", INDIGO_DOT, "打开智慧笑联");
+        xiaolianChip.setOnClickListener(v -> openXiaolianShortcut());
+        providers.addView(xiaolianChip, chipMargins());
 
         ujingChip = new LinearLayout(this);
         ujingChip.setOrientation(LinearLayout.HORIZONTAL);
         ujingChip.setGravity(Gravity.CENTER_VERTICAL);
-        ujingChip.setPadding(dp(11), dp(6), dp(10), dp(6));
+        ujingChip.setPadding(dp(10), dp(6), dp(9), dp(6));
         ujingChipDot = dotView(6, ACCENT_GLOW);
         LinearLayout.LayoutParams uChipDotLp = new LinearLayout.LayoutParams(dp(6), dp(6));
-        uChipDotLp.rightMargin = dp(6);
+        uChipDotLp.rightMargin = dp(5);
         ujingChip.addView(ujingChipDot, uChipDotLp);
         ujingChipText = text("U净 · 未登录 ›", 11.5f, ACCENT_LIGHT);
         ujingChipText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -379,26 +460,34 @@ public final class MainActivity extends ComponentActivity {
             if (recoveryCode != null) openOfficial(recoveryCode);
         });
 
+        // 底部三格高颜值操作砖（设备记录 · 相册识图 · 手电筒）
         LinearLayout actions = new LinearLayout(this);
         card.addView(actions, new LinearLayout.LayoutParams(-1, -2));
-        IconButton album = new IconButton("相册识别", R.drawable.ic_photo, ACCENT_LIGHT, secondaryButtonBg());
-        torchButton = new IconButton("手电筒", R.drawable.ic_flash, ACCENT_LIGHT, secondaryButtonBg());
-        addAction(actions, album, 52);
-        addAction(actions, torchButton, 52);
-        album.setOnClickListener(v -> {
+
+        recordsTile = new DockTile("设备记录", R.drawable.ic_history, ACCENT_LIGHT, secondaryTileBg());
+        DockTile albumTile = new DockTile("相册识图", R.drawable.ic_photo, ACCENT_LIGHT, secondaryTileBg());
+        torchTile = new DockTile("手电筒", R.drawable.ic_flash, ACCENT_LIGHT, secondaryTileBg());
+        addAction(actions, recordsTile, 62);
+        addAction(actions, albumTile, 62);
+        addAction(actions, torchTile, 62);
+
+        recordsTile.setOnClickListener(v -> showRecordsSheet());
+        refreshRecordsBadge();
+
+        albumTile.setOnClickListener(v -> {
             if (!paused) {
                 paused = true;
                 photo.launch(new String[]{"image/*"});
             }
         });
-        torchButton.setEnabled(false);
-        torchButton.setAlpha(0.45f);
-        torchButton.setOnClickListener(v -> toggleTorch());
+        torchTile.setEnabled(false);
+        torchTile.setAlpha(0.45f);
+        torchTile.setOnClickListener(v -> toggleTorch());
 
         // 底部隐私提示条
-        TextView privacy = text("本机离线识别  ·  不保存扫码记录", 11, MUTED);
+        TextView privacy = text("本机离线识别  ·  记录仅保存在本机", 11, MUTED);
         privacy.setGravity(Gravity.CENTER);
-        privacy.setPadding(0, dp(14), 0, dp(14));
+        privacy.setPadding(0, dp(13), 0, dp(13));
         privacy.setBackground(null);
         safe.addView(privacy, new LinearLayout.LayoutParams(-1, -2));
 
@@ -421,22 +510,67 @@ public final class MainActivity extends ComponentActivity {
 
     private LinearLayout.LayoutParams chipMargins() {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
-        p.setMargins(dp(4), 0, dp(4), 0);
+        p.setMargins(dp(3), 0, dp(3), 0);
         return p;
     }
 
-    private LinearLayout serviceChip(String label, int dotColor) {
+    private LinearLayout serviceChip(String label, int dotColor, String contentDesc) {
         LinearLayout chip = new LinearLayout(this);
         chip.setOrientation(LinearLayout.HORIZONTAL);
         chip.setGravity(Gravity.CENTER_VERTICAL);
-        chip.setPadding(dp(10), dp(6), dp(11), dp(6));
-        chip.setBackground(shape(0xFF17233B, 999, 0x44334973));
+        chip.setClickable(true);
+        chip.setFocusable(true);
+        chip.setPadding(dp(10), dp(6), dp(9), dp(6));
+        chip.setBackground(ripplePill(0xFF17233B, 0x55334973));
+        chip.setContentDescription(contentDesc);
         View dot = dotView(6, dotColor);
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(6), dp(6));
-        dlp.rightMargin = dp(6);
+        dlp.rightMargin = dp(5);
         chip.addView(dot, dlp);
         chip.addView(text(label, 11.5f, FG_2));
         return chip;
+    }
+
+    private void openPangguaiShortcut() {
+        if (paused) return;
+        Intent intent = DeviceIntents.forPangguaiApp(getPackageManager());
+        if (intent == null) {
+            setStatus("未安装胖乖生活，可直接扫码通过支付宝使用", Tone.WARN);
+            return;
+        }
+        try {
+            paused = true;
+            returningFromTarget = true;
+            setStatus("正在打开胖乖生活…", Tone.ACCENT);
+            startActivity(intent);
+        } catch (ActivityNotFoundException | SecurityException ex) {
+            returningFromTarget = false;
+            paused = false;
+            setStatus("无法打开胖乖生活，请检查安装状态", Tone.WARN);
+        }
+    }
+
+    private void openXiaolianShortcut() {
+        if (paused) return;
+        PackageManager packages = getPackageManager();
+        Intent home = DeviceIntents.forXiaolianHome(packages);
+        paused = true;
+        returningFromTarget = true;
+        setStatus("正在打开智慧笑联…", Tone.ACCENT);
+        if (tryStartScannerRoute(home)) return;
+        if (Intent.ACTION_VIEW.equals(home.getAction())) {
+            Intent launch = packages.getLaunchIntentForPackage(DeviceIntents.XIAOLIAN_PACKAGE);
+            if (launch != null && tryStartScannerRoute(launch)) return;
+        }
+        returningFromTarget = false;
+        paused = false;
+        setStatus("未安装智慧笑联，请检查安装状态", Tone.WARN);
+    }
+
+    private void refreshRecordsBadge() {
+        if (recordsTile == null || recordStore == null) return;
+        int total = recordStore.count();
+        recordsTile.setBadgeCount(total);
     }
 
     private View dotView(int sizeDp, int color) {
@@ -504,6 +638,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void onUpdateBadgeClick() {
+        if (paused) return;
         if (pendingUpdate != null && pendingUpdate.status() == UpdateChecker.Status.UPDATE_AVAILABLE) {
             showUpdateDialog(pendingUpdate);
             return;
@@ -530,8 +665,9 @@ public final class MainActivity extends ComponentActivity {
                     refreshUpdateBadge(false);
                     int ignoredVersion = updatePrefs.getInt(KEY_IGNORED_VERSION, 0);
                     boolean canPopup = foreground && !paused
-                        && ujingDialog == null && otherQrDialog == null && updateDialog == null;
-                    if (userInitiated || (canPopup && result.latestVersionCode() != ignoredVersion)) {
+                        && ujingDialog == null && otherQrDialog == null
+                        && recordsSheet == null && updateDialog == null;
+                    if (canPopup && (userInitiated || result.latestVersionCode() != ignoredVersion)) {
                         showUpdateDialog(result);
                     }
                     return;
@@ -906,7 +1042,9 @@ public final class MainActivity extends ComponentActivity {
                     if (target != current && !applyZoomRatio(active, target)) return false;
 
                     focusGeneration++;
+                    focusHintBusy = true;
                     setFocusHint(String.format(Locale.US, "画面缩放 %.1fx", target), Tone.ACCENT);
+                    updateZoomPill(target);
                     return true;
                 }
 
@@ -925,10 +1063,17 @@ public final class MainActivity extends ComponentActivity {
             }
 
             @Override
-            public boolean onSingleTapUp(MotionEvent event) {
+            public boolean onSingleTapConfirmed(MotionEvent event) {
                 if (ignoreTapForScale || scaleDetector.isInProgress()) return false;
                 preview.performClick();
                 focusAt(event.getX(), event.getY(), true);
+                return true;
+            }
+
+            @Override
+            public boolean onDoubleTap(MotionEvent event) {
+                if (ignoreTapForScale || scaleDetector.isInProgress()) return false;
+                toggleQuickZoom();
                 return true;
             }
         });
@@ -940,6 +1085,41 @@ public final class MainActivity extends ComponentActivity {
             scaleDetector.onTouchEvent(event);
             return gestures.onTouchEvent(event) || ignoreTapForScale;
         });
+    }
+
+    private void toggleQuickZoom() {
+        Camera active = camera;
+        if (active == null || paused || !foreground) return;
+        ZoomState zoomState = active.getCameraInfo().getZoomState().getValue();
+        if (zoomState == null) return;
+        float minZoom = zoomState.getMinZoomRatio();
+        float maxZoom = zoomState.getMaxZoomRatio();
+        if (maxZoom <= 1.05f) return;
+
+        float current = zoomState.getZoomRatio();
+        float desired = current >= 1.5f ? 1f : Math.min(2f, maxZoom);
+        float target = CameraZoom.nextZoomRatio(desired, 1f, minZoom, maxZoom);
+        if (!applyZoomRatio(active, target)) return;
+
+        if (rootView != null) rootView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        focusGeneration++;
+        focusHintBusy = true;
+        setFocusHint(String.format(Locale.US, "画面缩放 %.1fx", target), Tone.ACCENT);
+        updateZoomPill(target);
+        restoreFocusHint(focusGeneration);
+    }
+
+    private void updateZoomPill(float ratio) {
+        if (zoomPill == null) return;
+        boolean zoomed = ratio >= 1.15f;
+        String label = Math.abs(ratio - Math.round(ratio)) < 0.05f
+            ? Math.round(ratio) + "×"
+            : String.format(Locale.US, "%.1f×", ratio);
+        zoomPill.setText(label);
+        zoomPill.setTextColor(zoomed ? FG : ACCENT_LIGHT);
+        zoomPill.setBackground(ripplePill(
+            zoomed ? 0xE62563EB : 0xCC14213B,
+            zoomed ? 0xAA93C5FD : 0x663B7CF6));
     }
 
     private static boolean applyZoomRatio(Camera camera, float ratio) {
@@ -962,7 +1142,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void showUjingLogin() {
-        if (paused || otherQrDialog != null || updateDialog != null) return;
+        if (paused || otherQrDialog != null || updateDialog != null || recordsSheet != null) return;
         paused = true;
 
         LinearLayout content = dialogContainer();
@@ -1027,6 +1207,7 @@ public final class MainActivity extends ComponentActivity {
         }
 
         dialog.setOnDismissListener(ignored -> {
+            if (ujingDialog != dialog) return;
             if (ujingForm != null) ujingForm.cancelTimer();
             ujingForm = null;
             ujingDialog = null;
@@ -1254,11 +1435,20 @@ public final class MainActivity extends ComponentActivity {
                 camera.getCameraControl().cancelFocusAndMetering();
                 cameraButton.setVisibility(View.GONE);
                 boolean flash = camera.getCameraInfo().hasFlashUnit();
-                torchButton.setEnabled(flash);
-                torchButton.setAlpha(flash ? 1f : 0.45f);
-                if (!flash) torchButton.setContentDescription("手电筒，当前设备不支持闪光灯");
-                setFocusHint(DEFAULT_FOCUS_HINT, Tone.IDLE);
-                setStatus("对准二维码开始识别", Tone.IDLE);
+                hasFlashUnit = flash;
+                torchTile.setEnabled(flash);
+                torchTile.setAlpha(flash ? 1f : 0.45f);
+                if (!flash) torchTile.setContentDescription("手电筒，当前设备不支持闪光灯");
+                applyTorchStyle(false);
+                camera.getCameraInfo().getZoomState().observe(this, zs -> {
+                    if (zs == null || zoomPill == null) return;
+                    boolean canZoom = zs.getMaxZoomRatio() > 1.05f;
+                    zoomPill.setVisibility(canZoom ? View.VISIBLE : View.GONE);
+                    if (canZoom) updateZoomPill(zs.getZoomRatio());
+                });
+                focusHintBusy = false;
+                applyIdleFocusHint();
+                if (!paused && recovery.getVisibility() != View.VISIBLE) setStatus("对准二维码开始识别", Tone.IDLE);
             } catch (Exception ex) {
                 camera = null;
                 setStatus("相机暂不可用，可以从相册识别", Tone.WARN);
@@ -1282,6 +1472,7 @@ public final class MainActivity extends ComponentActivity {
             point, autofocus ? FocusMeteringAction.FLAG_AF | FocusMeteringAction.FLAG_AE : FocusMeteringAction.FLAG_AE)
             .setAutoCancelDuration(3, TimeUnit.SECONDS).build();
         if (manual) {
+            focusHintBusy = true;
             focusView.show(x, y);
             setFocusHint(autofocus ? "正在对焦…" : "当前镜头不支持定点对焦", autofocus ? Tone.ACCENT : Tone.IDLE);
         }
@@ -1311,29 +1502,59 @@ public final class MainActivity extends ComponentActivity {
     private void restoreFocusHint(int generation) {
         focusHint.postDelayed(() -> {
             if (!isDestroyed() && generation == focusGeneration) {
-                setFocusHint(DEFAULT_FOCUS_HINT, Tone.IDLE);
+                focusHintBusy = false;
+                applyIdleFocusHint();
             }
         }, 1800);
+    }
+
+    private void applyIdleFocusHint() {
+        if (focusHintBusy || camera == null) return;
+        if (darkEnvironment && !torch && hasFlashUnit) {
+            setFocusHint(DARK_FOCUS_HINT, Tone.WARN);
+        } else {
+            setFocusHint(DEFAULT_FOCUS_HINT, Tone.IDLE);
+        }
+    }
+
+    private void applyDarkHint(boolean dark) {
+        darkEnvironment = dark;
+        if (!torch) applyTorchStyle(false);
+        applyIdleFocusHint();
     }
 
     private void toggleTorch() {
         if (camera == null || !camera.getCameraInfo().hasFlashUnit()) return;
         torch = !torch;
         camera.getCameraControl().enableTorch(torch);
+        if (torch) {
+            darkDetector = new FrameLuma.DarkDetector();
+            darkEnvironment = false;
+        }
         applyTorchStyle(torch);
+        applyIdleFocusHint();
     }
 
     private void applyTorchStyle(boolean active) {
-        if (torchButton == null) return;
-        torchButton.setLabel(active ? "关闭灯光" : "手电筒");
+        if (torchTile == null) return;
         if (active) {
-            torchButton.setBackground(gradientButtonBg(AMBER_BRIGHT, AMBER, 0x44FFFFFF));
-            torchButton.setLabelColor(BG);
-            torchButton.setIconTint(BG);
+            torchTile.setLabel("关闭灯光");
+            torchTile.setBackground(gradientTileBg(AMBER_BRIGHT, AMBER, 0x44FFFFFF));
+            torchTile.setLabelColor(BG);
+            torchTile.setIconTint(BG);
+        } else if (darkEnvironment && hasFlashUnit) {
+            torchTile.setLabel("开手电筒");
+            torchTile.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x38FBBF24),
+                shape(0xFF282218, 18, 0xAAFAB005),
+                shape(Color.WHITE, 18, 0)));
+            torchTile.setLabelColor(0xFFFDE68A);
+            torchTile.setIconTint(AMBER_BRIGHT);
         } else {
-            torchButton.setBackground(secondaryButtonBg());
-            torchButton.setLabelColor(FG);
-            torchButton.setIconTint(ACCENT_LIGHT);
+            torchTile.setLabel("手电筒");
+            torchTile.setBackground(secondaryTileBg());
+            torchTile.setLabelColor(FG);
+            torchTile.setIconTint(ACCENT_LIGHT);
         }
     }
 
@@ -1343,13 +1564,32 @@ public final class MainActivity extends ComponentActivity {
             proxy.close();
             return;
         }
-        if (proxy.getImage() == null) {
+        Image mediaImage = proxy.getImage();
+        if (mediaImage == null) {
             proxy.close();
             processing.set(false);
             return;
         }
+        long nowMs = SystemClock.elapsedRealtime();
+        FrameLuma.DarkDetector detector = darkDetector;
+        if (!torch && hasFlashUnit && detector.shouldSample(nowMs)) {
+            Image.Plane[] planes = mediaImage.getPlanes();
+            if (planes.length > 0) {
+                Image.Plane y = planes[0];
+                double luma = FrameLuma.sampleAverageLuma(
+                    y.getBuffer(), mediaImage.getWidth(), mediaImage.getHeight(),
+                    y.getRowStride(), y.getPixelStride());
+                boolean prevDark = detector.isDark();
+                boolean nextDark = detector.update(luma, nowMs);
+                if (nextDark != prevDark) {
+                    runOnUiThread(() -> {
+                        if (foreground && !torch && detector == darkDetector && !isFinishing()) applyDarkHint(nextDark);
+                    });
+                }
+            }
+        }
         try {
-            scanner.process(InputImage.fromMediaImage(proxy.getImage(), proxy.getImageInfo().getRotationDegrees()))
+            scanner.process(InputImage.fromMediaImage(mediaImage, proxy.getImageInfo().getRotationDegrees()))
                 .addOnSuccessListener(codes -> {
                     if (!paused && foreground && !isDestroyed()) {
                         String raw = firstCode(codes);
@@ -1366,25 +1606,48 @@ public final class MainActivity extends ComponentActivity {
         }
     }
 
-    private void scanPhoto(InputImage image) {
+    private void scanPhoto(Uri uri, String readError) {
+        int generation = ++photoGeneration;
+        paused = true;
+        recoveryCode = null;
+        recovery.setVisibility(View.GONE);
         setStatus("正在识别图片…", Tone.ACCENT);
-        scanner.process(image)
-            .addOnSuccessListener(codes -> {
-                if (isDestroyed()) return;
-                String raw = firstCode(codes);
-                if (raw == null) {
+        // A remote content provider may block while it opens or decodes the shared image.
+        executor.execute(() -> {
+            try {
+                InputImage image = InputImage.fromFilePath(this, uri);
+                runOnUiThread(() -> recognizePhoto(image, generation));
+            } catch (Exception ex) {
+                runOnUiThread(() -> {
+                    if (isDestroyed() || isFinishing() || generation != photoGeneration) return;
                     paused = false;
-                    setStatus("没有识别到二维码，请选择更清晰的照片", Tone.WARN);
-                } else {
-                    handleCode(raw);
-                }
-            })
-            .addOnFailureListener(ex -> {
-                if (!isDestroyed()) {
-                    paused = false;
-                    setStatus("图片识别失败，请换一张照片", Tone.WARN);
-                }
-            });
+                    setStatus(readError, Tone.WARN);
+                });
+            }
+        });
+    }
+
+    private void recognizePhoto(InputImage image, int generation) {
+        if (isDestroyed() || isFinishing() || generation != photoGeneration) return;
+        Task<List<Barcode>> recognition;
+        try {
+            recognition = scanner.process(image);
+        } catch (RuntimeException ex) {
+            paused = false;
+            setStatus("图片识别失败，请换一张照片", Tone.WARN);
+            return;
+        }
+        recognition.addOnCompleteListener(task -> {
+            if (isDestroyed() || isFinishing() || generation != photoGeneration) return;
+            String raw = task.isSuccessful() ? firstCode(task.getResult()) : null;
+            if (raw == null) {
+                paused = false;
+                setStatus(task.isSuccessful() ? "没有识别到二维码，请选择更清晰的照片"
+                    : "图片识别失败，请换一张照片", Tone.WARN);
+            } else {
+                handleCode(raw);
+            }
+        });
     }
 
     private static String firstCode(List<Barcode> codes) {
@@ -1395,6 +1658,17 @@ public final class MainActivity extends ComponentActivity {
     private void handleCode(String raw) {
         if (isDestroyed() || isFinishing()) return;
         gate.block(raw);
+        dispatchScannedRaw(raw, true);
+    }
+
+    private void launchFromRecord(ScanRecordStore.ScanRecord record) {
+        if (isDestroyed() || isFinishing() || record == null) return;
+        if (recordsSheet != null) recordsSheet.dismiss();
+        recordsSheet = null;
+        dispatchScannedRaw(record.rawCode(), false);
+    }
+
+    private void dispatchScannedRaw(String raw, boolean fromLiveScan) {
         paused = true;
         recovery.setVisibility(View.GONE);
         recoveryCode = null;
@@ -1408,11 +1682,23 @@ public final class MainActivity extends ComponentActivity {
                 paused = false;
                 setStatus(ex.getMessage(), Tone.WARN);
             } else {
+                recordStore.recordScan(trimmed);
+                refreshRecordsBadge();
+                triggerScanHaptic(fromLiveScan);
                 showOtherQrChooser(trimmed);
             }
             return;
         }
+        recordStore.recordScan(raw);
+        refreshRecordsBadge();
+        triggerScanHaptic(fromLiveScan);
         openDevice(code, raw);
+    }
+
+    private void triggerScanHaptic(boolean strongConfirm) {
+        if (rootView == null) return;
+        rootView.performHapticFeedback(
+            strongConfirm ? HapticFeedbackConstants.CONFIRM : HapticFeedbackConstants.CLOCK_TICK);
     }
 
     private void showOtherQrChooser(String raw) {
@@ -1420,7 +1706,8 @@ public final class MainActivity extends ComponentActivity {
         paused = true;
 
         LinearLayout content = dialogContainer();
-        content.addView(dialogPill("外部二维码", ACCENT_SOFT, ACCENT_LIGHT, 0x553B7CF6));
+        boolean webUrl = DeviceIntents.isWebUrl(raw);
+        content.addView(dialogPill(webUrl ? "网页二维码" : "外部二维码", ACCENT_SOFT, ACCENT_LIGHT, 0x553B7CF6));
 
         TextView title = text("选择识别方式", 21, FG);
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
@@ -1433,7 +1720,9 @@ public final class MainActivity extends ComponentActivity {
         previewBox.setBackground(shape(SURFACE_WELL, 14, LINE));
         content.addView(previewBox, new LinearLayout.LayoutParams(-1, -2));
 
-        addDialogText(content, "支付宝识别将直接解析打开；微信识别将跳转微信扫一扫。", MUTED);
+        addDialogText(content, webUrl
+            ? "支付宝识别将直接解析打开；微信识别将跳转微信扫一扫；也可以直接复制或用浏览器打开。"
+            : "支付宝识别将直接解析打开；微信识别将跳转微信扫一扫；也可以直接复制内容。", MUTED);
 
         AlertDialog dialog = createStyledDialog(content, 0x773B7CF6);
         otherQrDialog = dialog;
@@ -1454,12 +1743,39 @@ public final class MainActivity extends ComponentActivity {
             () -> DeviceIntents.forAlipayQrRoute(raw),
             "正在打开支付宝…", "未能打开支付宝，请检查安装状态"));
 
+        // 实用工具行：复制内容 +（网页链接时）浏览器打开
+        LinearLayout utilRow = new LinearLayout(this);
+        LinearLayout.LayoutParams utilLp = new LinearLayout.LayoutParams(-1, -2);
+        utilLp.topMargin = dp(6);
+        content.addView(utilRow, utilLp);
+        IconButton copyBtn = new IconButton("复制内容", R.drawable.ic_copy, ACCENT_LIGHT, secondaryButtonBg());
+        addAction(utilRow, copyBtn, 46);
+        copyBtn.setOnClickListener(v -> {
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(ClipData.newPlainText("mj扫码器二维码内容", raw));
+                otherQrDialog = null;
+                paused = false;
+                setStatus("已复制二维码内容", Tone.OK);
+                dialog.dismiss();
+            } else {
+                setStatus("当前无法访问剪贴板", Tone.WARN);
+            }
+        });
+        if (webUrl) {
+            IconButton browserBtn = new IconButton("浏览器打开", R.drawable.ic_browser, ACCENT_LIGHT, secondaryButtonBg());
+            addAction(utilRow, browserBtn, 46);
+            browserBtn.setOnClickListener(v -> openOtherQrTarget(dialog,
+                () -> DeviceIntents.forWebUrl(raw),
+                "正在打开浏览器…", "未能打开浏览器，请检查安装状态"));
+        }
+
         LinearLayout cancelRow = new LinearLayout(this);
         LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(-1, -2);
         cancelLp.topMargin = dp(6);
         content.addView(cancelRow, cancelLp);
-        Button cancel = secondaryButton("取消");
-        addAction(cancelRow, cancel, 46);
+        Button cancel = tintedButton("取消", Color.TRANSPARENT, MUTED, 0);
+        addAction(cancelRow, cancel, 42);
         cancel.setOnClickListener(v -> dialog.dismiss());
 
         dialog.setOnDismissListener(ignored -> {
@@ -1512,7 +1828,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void finishUjingLookup(DeviceCode code, UjingResolveResult result) {
-        if (isDestroyed() || isFinishing()) return;
+        if (isDestroyed() || isFinishing() || recoveryCode != code) return;
         if (result.outcome() == UjingResolveResult.Outcome.STAY_IN_SCANNER) {
             paused = false;
             returningFromTarget = false;
@@ -1636,6 +1952,7 @@ public final class MainActivity extends ComponentActivity {
     public void onResume() {
         super.onResume();
         foreground = true;
+        finder.setRunning(preview.getPreviewStreamState().getValue() == PreviewView.StreamState.STREAMING);
         if (returningFromTarget) {
             returningFromTarget = false;
             paused = false;
@@ -1656,9 +1973,11 @@ public final class MainActivity extends ComponentActivity {
                 startCamera();
             } else {
                 camera.getCameraControl().cancelFocusAndMetering();
-                setFocusHint(DEFAULT_FOCUS_HINT, Tone.IDLE);
+                focusHintBusy = false;
+                applyIdleFocusHint();
             }
         }
+        refreshRecordsBadge();
         if (updateDialog != null) updateDialog.installWhenForeground();
     }
 
@@ -1667,6 +1986,9 @@ public final class MainActivity extends ComponentActivity {
         foreground = false;
         super.onPause();
         focusGeneration++;
+        focusHintBusy = false;
+        darkDetector = new FrameLuma.DarkDetector();
+        darkEnvironment = false;
         if (finder != null) finder.setRunning(false);
         if (focusView != null) focusView.clear();
         if (camera != null) {
@@ -1689,8 +2011,7 @@ public final class MainActivity extends ComponentActivity {
 
     @Override
     public void onDestroy() {
-        if (otherQrDialog != null) otherQrDialog.dismiss();
-        if (ujingDialog != null) ujingDialog.dismiss();
+        dismissBlockingDialogs();
         if (updateDialog != null) {
             updateDialog.cancelDownload();
             updateDialog.dialog.dismiss();
@@ -1701,6 +2022,574 @@ public final class MainActivity extends ComponentActivity {
         scanner.close();
         executor.shutdown();
         super.onDestroy();
+    }
+
+    // ── 常用设备记录底部抽屉与重命名 ───────────────────────────────
+
+    private void showRecordsSheet() {
+        if (isDestroyed() || isFinishing() || recordsSheet != null) return;
+        if (paused || otherQrDialog != null || ujingDialog != null || updateDialog != null) return;
+        paused = true;
+        recordsSheet = new RecordsSheet();
+        recordsSheet.show();
+    }
+
+    private final class RecordsSheet {
+        private final Dialog dialog;
+        private final TextView countPill;
+        private final TextView clearBtn;
+        private final HorizontalScrollView filterScroll;
+        private final LinearLayout filterRow;
+        private final LinearLayout listContainer;
+        private ScanRecordStore.Category activeFilter;
+
+        RecordsSheet() {
+            dialog = new Dialog(MainActivity.this);
+            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+            LinearLayout sheet = new LinearLayout(MainActivity.this);
+            sheet.setOrientation(LinearLayout.VERTICAL);
+            sheet.setPadding(dp(18), dp(12), dp(18), Math.max(dp(18), bottomSystemInset + dp(14)));
+            sheet.setBackground(topRoundedShape(0xFA10182B, 28, 0xFF2D4168));
+
+            // 顶部拖拽指示条
+            View handle = new View(MainActivity.this);
+            handle.setBackground(shape(0xFF3E5278, 999, 0));
+            handle.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(dp(40), dp(4));
+            hLp.gravity = Gravity.CENTER_HORIZONTAL;
+            hLp.bottomMargin = dp(14);
+            sheet.addView(handle, hLp);
+
+            // 头部标题行
+            LinearLayout headerRow = new LinearLayout(MainActivity.this);
+            headerRow.setOrientation(LinearLayout.HORIZONTAL);
+            headerRow.setGravity(Gravity.CENTER_VERTICAL);
+            sheet.addView(headerRow, new LinearLayout.LayoutParams(-1, -2));
+
+            TextView title = text("常用设备记录", 19, FG);
+            title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            headerRow.addView(title, new LinearLayout.LayoutParams(-2, -2));
+
+            countPill = text("", 11, ACCENT_LIGHT);
+            countPill.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            countPill.setPadding(dp(9), dp(3), dp(9), dp(3));
+            countPill.setBackground(shape(ACCENT_SOFT, 999, 0x553B7CF6));
+            LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(-2, -2);
+            cpLp.leftMargin = dp(8);
+            headerRow.addView(countPill, cpLp);
+
+            View spacer = new View(MainActivity.this);
+            headerRow.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
+
+            clearBtn = text("清空", 12, DANGER);
+            clearBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            clearBtn.setPadding(dp(11), dp(6), dp(11), dp(6));
+            clearBtn.setBackground(ripplePill(DANGER_BG, DANGER_LINE));
+            clearBtn.setOnClickListener(v -> showClearRecordsConfirm(this::refresh));
+            LinearLayout.LayoutParams clrLp = new LinearLayout.LayoutParams(-2, -2);
+            clrLp.rightMargin = dp(8);
+            headerRow.addView(clearBtn, clrLp);
+
+            TextView closeBtn = text("✕", 13.5f, MUTED);
+            closeBtn.setGravity(Gravity.CENTER);
+            closeBtn.setBackground(ripplePill(SURFACE_ELEVATED, LINE_STRONG));
+            closeBtn.setContentDescription("关闭设备记录");
+            closeBtn.setOnClickListener(v -> dialog.dismiss());
+            headerRow.addView(closeBtn, new LinearLayout.LayoutParams(dp(32), dp(32)));
+
+            TextView subtitle = text("点一下卡片直接进入设备，点右侧铅笔可自定义起名", 12, MUTED);
+            subtitle.setPadding(0, dp(5), 0, dp(12));
+            sheet.addView(subtitle, new LinearLayout.LayoutParams(-1, -2));
+
+            // 分类筛选横条
+            filterScroll = new HorizontalScrollView(MainActivity.this);
+            filterScroll.setHorizontalScrollBarEnabled(false);
+            filterRow = new LinearLayout(MainActivity.this);
+            filterRow.setOrientation(LinearLayout.HORIZONTAL);
+            filterScroll.addView(filterRow);
+            LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(-1, -2);
+            fsLp.bottomMargin = dp(12);
+            sheet.addView(filterScroll, fsLp);
+
+            // 记录卡片滚动区（限定合理最大高度）
+            int maxListH = Math.min(dp(390),
+                Math.round(getResources().getDisplayMetrics().heightPixels * 0.50f));
+            ScrollView scroll = new ScrollView(MainActivity.this) {
+                @Override
+                protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                    super.onMeasure(widthMeasureSpec,
+                        MeasureSpec.makeMeasureSpec(maxListH, MeasureSpec.AT_MOST));
+                }
+            };
+            scroll.setVerticalScrollBarEnabled(false);
+            listContainer = new LinearLayout(MainActivity.this);
+            listContainer.setOrientation(LinearLayout.VERTICAL);
+            scroll.addView(listContainer, new FrameLayout.LayoutParams(-1, -2));
+            sheet.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
+
+            dialog.setContentView(sheet);
+            dialog.setCanceledOnTouchOutside(true);
+            dialog.setOnDismissListener(ignored -> {
+                if (recordsSheet != this) return;
+                recordsSheet = null;
+                if (!returningFromTarget && otherQrDialog == null && ujingDialog == null && updateDialog == null) {
+                    paused = false;
+                }
+            });
+            refresh();
+        }
+
+        void show() {
+            dialog.show();
+            Window window = dialog.getWindow();
+            if (window != null) {
+                window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                window.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT);
+                window.setGravity(Gravity.BOTTOM);
+                window.setDimAmount(0.68f);
+                window.setWindowAnimations(android.R.style.Animation_InputMethod);
+            }
+        }
+
+        void dismiss() {
+            dialog.dismiss();
+        }
+
+        void refresh() {
+            List<ScanRecordStore.ScanRecord> all = recordStore.listAll();
+            int total = all.size();
+            countPill.setText(getString(R.string.records_count_pill, total));
+            countPill.setVisibility(total > 0 ? View.VISIBLE : View.GONE);
+            clearBtn.setVisibility(total > 0 ? View.VISIBLE : View.GONE);
+
+            if (activeFilter != null && recordStore.listByCategory(activeFilter).isEmpty()) {
+                activeFilter = null;
+            }
+            rebuildFilters(all);
+
+            List<ScanRecordStore.ScanRecord> shown = recordStore.listByCategory(activeFilter);
+            listContainer.removeAllViews();
+            if (shown.isEmpty()) {
+                listContainer.addView(buildEmptyRecordsView());
+            } else {
+                long now = System.currentTimeMillis();
+                for (int i = 0; i < shown.size(); i++) {
+                    View card = buildRecordCard(shown.get(i), now);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                    if (i > 0) lp.topMargin = dp(9);
+                    listContainer.addView(card, lp);
+                }
+            }
+            refreshRecordsBadge();
+        }
+
+        private void rebuildFilters(List<ScanRecordStore.ScanRecord> all) {
+            filterRow.removeAllViews();
+            if (all.isEmpty()) {
+                filterScroll.setVisibility(View.GONE);
+                return;
+            }
+            int distinctCategories = 0;
+            for (ScanRecordStore.Category cat : ScanRecordStore.Category.values()) {
+                for (ScanRecordStore.ScanRecord r : all) {
+                    if (r.category() == cat) {
+                        distinctCategories++;
+                        break;
+                    }
+                }
+            }
+            if (distinctCategories <= 1) {
+                filterScroll.setVisibility(View.GONE);
+                return;
+            }
+            filterScroll.setVisibility(View.VISIBLE);
+            filterRow.addView(filterChip("全部", null, 0), filterChipMargins(true));
+            for (ScanRecordStore.Category cat : ScanRecordStore.Category.values()) {
+                if (!recordStore.listByCategory(cat).isEmpty()) {
+                    filterRow.addView(filterChip(categoryName(cat), cat, categoryColor(cat)),
+                        filterChipMargins(false));
+                }
+            }
+        }
+
+        private LinearLayout.LayoutParams filterChipMargins(boolean first) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            if (!first) lp.leftMargin = dp(7);
+            return lp;
+        }
+
+        private LinearLayout filterChip(String label, ScanRecordStore.Category cat, int dotColor) {
+            boolean selected = activeFilter == cat;
+            LinearLayout chip = new LinearLayout(MainActivity.this);
+            chip.setOrientation(LinearLayout.HORIZONTAL);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setClickable(true);
+            chip.setFocusable(true);
+            chip.setPadding(dp(12), dp(6), dp(12), dp(6));
+            chip.setBackground(ripplePill(
+                selected ? ACCENT : 0xFF17233B,
+                selected ? 0x8893C5FD : 0x55334973));
+            if (dotColor != 0 && !selected) {
+                View dot = dotView(6, dotColor);
+                LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dp(6), dp(6));
+                dLp.rightMargin = dp(6);
+                chip.addView(dot, dLp);
+            }
+            TextView tv = text(label, 12, selected ? FG : FG_2);
+            tv.setTypeface(Typeface.create("sans-serif-medium", selected ? Typeface.BOLD : Typeface.NORMAL));
+            chip.addView(tv);
+            chip.setOnClickListener(v -> {
+                activeFilter = cat;
+                refresh();
+            });
+            return chip;
+        }
+
+        private View buildRecordCard(ScanRecordStore.ScanRecord record, long now) {
+            int brandColor = categoryColor(record.category());
+            int emblemBg = categorySoftBg(record.category());
+            int emblemStroke = categorySoftStroke(record.category());
+
+            LinearLayout card = new LinearLayout(MainActivity.this);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setClickable(true);
+            card.setFocusable(true);
+            card.setPadding(dp(12), dp(12), dp(10), dp(12));
+            card.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x3360A5FA),
+                shape(0xFF172440, 18, 0xFF283C63),
+                shape(Color.WHITE, 18, 0)));
+            card.setOnClickListener(v -> launchFromRecord(record));
+
+            // 左侧品牌色标
+            TextView emblem = text(categoryMonogram(record.category()), 16, brandColor);
+            emblem.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            emblem.setGravity(Gravity.CENTER);
+            emblem.setBackground(shape(emblemBg, 13, emblemStroke));
+            emblem.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams emLp = new LinearLayout.LayoutParams(dp(42), dp(42));
+            emLp.rightMargin = dp(12);
+            card.addView(emblem, emLp);
+
+            // 中间标题与副标题
+            LinearLayout info = new LinearLayout(MainActivity.this);
+            info.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0, -2, 1);
+            infoLp.rightMargin = dp(8);
+            card.addView(info, infoLp);
+
+            LinearLayout topLine = new LinearLayout(MainActivity.this);
+            topLine.setOrientation(LinearLayout.HORIZONTAL);
+            topLine.setGravity(Gravity.CENTER_VERTICAL);
+            info.addView(topLine, new LinearLayout.LayoutParams(-1, -2));
+
+            String titleText = record.displayName().isEmpty() ? "二维码" : record.displayName();
+            TextView nameView = text(titleText, 15, FG);
+            nameView.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            nameView.setSingleLine(true);
+            nameView.setEllipsize(TextUtils.TruncateAt.END);
+            topLine.addView(nameView, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            if (record.hasCustomName()) {
+                TextView tag = text(categoryShortName(record.category()), 10, brandColor);
+                tag.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                tag.setPadding(dp(6), dp(2), dp(6), dp(2));
+                tag.setBackground(shape(emblemBg, 999, emblemStroke));
+                LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(-2, -2);
+                tagLp.leftMargin = dp(6);
+                topLine.addView(tag, tagLp);
+            }
+
+            String relTime = ScanRecordStore.formatRelativeTime(record.lastUsedAt(), now);
+            String summary = record.codeSummary().isEmpty() ? "" : record.codeSummary() + " · ";
+            String usage = record.useCount() > 1 ? " · " + record.useCount() + "次" : "";
+            TextView metaView = text(summary + relTime + usage, 11.5f, MUTED);
+            metaView.setSingleLine(true);
+            metaView.setEllipsize(TextUtils.TruncateAt.END);
+            metaView.setPadding(0, dp(3), 0, 0);
+            info.addView(metaView, new LinearLayout.LayoutParams(-1, -2));
+
+            // 右侧重命名 + 删除快捷图标按钮
+            ImageView editBtn = cardIconAction(R.drawable.ic_edit, ACCENT_LIGHT, "重命名 " + titleText);
+            editBtn.setOnClickListener(v -> showRenameRecordDialog(record, this::refresh));
+            LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+            editLp.rightMargin = dp(6);
+            card.addView(editBtn, editLp);
+
+            ImageView deleteBtn = cardIconAction(R.drawable.ic_delete, MUTED, "删除 " + titleText);
+            deleteBtn.setOnClickListener(v -> {
+                recordStore.delete(record.id());
+                refresh();
+                setStatus("已删除记录", Tone.IDLE);
+            });
+            card.addView(deleteBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
+
+            return card;
+        }
+
+        private ImageView cardIconAction(int iconRes, int tint, String desc) {
+            ImageView btn = new ImageView(MainActivity.this);
+            btn.setImageResource(iconRes);
+            btn.setImageTintList(ColorStateList.valueOf(tint));
+            btn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            btn.setPadding(dp(9), dp(9), dp(9), dp(9));
+            btn.setClickable(true);
+            btn.setFocusable(true);
+            btn.setContentDescription(desc);
+            btn.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x3860A5FA),
+                shape(0xFF203052, 11, 0x553B527E),
+                shape(Color.WHITE, 11, 0)));
+            return btn;
+        }
+
+        private View buildEmptyRecordsView() {
+            LinearLayout box = new LinearLayout(MainActivity.this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setGravity(Gravity.CENTER_HORIZONTAL);
+            box.setPadding(dp(20), dp(30), dp(20), dp(26));
+            box.setBackground(shape(SURFACE_WELL, 20, LINE));
+
+            ImageView ico = new ImageView(MainActivity.this);
+            ico.setImageResource(R.drawable.ic_history);
+            ico.setImageTintList(ColorStateList.valueOf(ACCENT_GLOW));
+            ico.setPadding(dp(14), dp(14), dp(14), dp(14));
+            ico.setBackground(shape(ACCENT_SOFT, 999, 0x553B7CF6));
+            ico.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(dp(54), dp(54));
+            iLp.bottomMargin = dp(14);
+            box.addView(ico, iLp);
+
+            TextView t = text("还没有常用设备记录", 15.5f, FG);
+            t.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            box.addView(t);
+
+            TextView sub = text("扫过的饮水机、洗衣机、吹风机等会自动保存在本机\n下次点击卡片就能直达，还能自定义起名", 12.5f, MUTED);
+            sub.setGravity(Gravity.CENTER);
+            sub.setLineSpacing(dp(3), 1f);
+            sub.setPadding(0, dp(7), 0, 0);
+            box.addView(sub);
+            return box;
+        }
+    }
+
+    private void showRenameRecordDialog(ScanRecordStore.ScanRecord record, Runnable onChanged) {
+        if (renameDialog != null) renameDialog.dismiss();
+
+        LinearLayout content = dialogContainer();
+        int brandColor = categoryColor(record.category());
+        content.addView(dialogPill(
+            categoryName(record.category()),
+            categorySoftBg(record.category()),
+            brandColor,
+            categorySoftStroke(record.category())));
+
+        TextView title = text("为设备命名", 20, FG);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(10), 0, dp(4));
+        content.addView(title);
+
+        String subInfo = record.codeSummary().isEmpty() ? record.defaultName() : record.codeSummary();
+        TextView subtitle = text("设备标识：" + subInfo, 12.5f, MUTED);
+        subtitle.setPadding(0, 0, 0, dp(12));
+        content.addView(subtitle);
+
+        int limit = ScanRecordStore.MAX_CUSTOM_NAME_CODE_POINTS;
+        EditText input = ujingInput("例如：3号楼2层饮水机", InputType.TYPE_CLASS_TEXT, limit);
+        // LengthFilter counts UTF-16 units, while stored names are capped in Unicode code points.
+        input.setFilters(new InputFilter[]{(source, start, end, dest, dstart, dend) -> {
+            int remaining = limit - Character.codePointCount(dest, 0, dstart)
+                - Character.codePointCount(dest, dend, dest.length());
+            if (remaining <= 0) return "";
+            if (Character.codePointCount(source, start, end) <= remaining) return null;
+            return source.subSequence(start, Character.offsetByCodePoints(source, start, remaining));
+        }});
+        input.setText(record.customName());
+        input.setSelection(input.getText().length());
+        content.addView(input, new LinearLayout.LayoutParams(-1, dp(50)));
+
+        // 快捷命名标签，单手一点即填
+        HorizontalScrollView presetScroll = new HorizontalScrollView(this);
+        presetScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout presetRow = new LinearLayout(this);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+        presetScroll.addView(presetRow);
+        LinearLayout.LayoutParams psLp = new LinearLayout.LayoutParams(-1, -2);
+        psLp.topMargin = dp(10);
+        psLp.bottomMargin = dp(14);
+        content.addView(presetScroll, psLp);
+
+        String[] presets = switch (record.category()) {
+            case XIAOLIAN -> new String[]{"楼层饮水机", "宿舍热水", "1号饮水机", "澡堂水控"};
+            case UJING -> new String[]{"1号洗衣机", "2号洗衣机", "烘干机", "洗鞋机"};
+            case PANGGUAI -> new String[]{"走廊吹风机", "宿舍饮水机", "宿舍吹风机", "热水机"};
+            case OTHER -> new String[]{"楼下贩卖机", "食堂收款码", "常用链接", "快捷码"};
+        };
+        for (int i = 0; i < presets.length; i++) {
+            String preset = presets[i];
+            TextView chip = text(preset, 11.5f, FG_2);
+            chip.setPadding(dp(10), dp(5), dp(10), dp(5));
+            chip.setBackground(ripplePill(0xFF17233B, 0x55334973));
+            chip.setOnClickListener(v -> {
+                input.setText(preset);
+                input.setSelection(preset.length());
+            });
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(-2, -2);
+            if (i > 0) cLp.leftMargin = dp(6);
+            presetRow.addView(chip, cLp);
+        }
+        if (record.hasCustomName()) {
+            TextView reset = text("恢复默认", 11.5f, AMBER_BRIGHT);
+            reset.setPadding(dp(10), dp(5), dp(10), dp(5));
+            reset.setBackground(ripplePill(0xFF282218, 0x66F59E0B));
+            reset.setOnClickListener(v -> input.setText(""));
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(-2, -2);
+            rLp.leftMargin = dp(6);
+            presetRow.addView(reset, rLp);
+        }
+
+        AlertDialog dialog = createStyledDialog(content, LINE_STRONG);
+        renameDialog = dialog;
+
+        LinearLayout actions = new LinearLayout(this);
+        content.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+        Button cancel = secondaryButton("取消");
+        Button save = primaryButton("保存名称");
+        addAction(actions, cancel, 48);
+        addAction(actions, save, 48);
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        save.setOnClickListener(v -> {
+            recordStore.rename(record.id(), input.getText().toString());
+            if (onChanged != null) onChanged.run();
+            dialog.dismiss();
+        });
+
+        dialog.setOnDismissListener(ignored -> {
+            if (renameDialog == dialog) renameDialog = null;
+        });
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        input.requestFocus();
+    }
+
+    private void showClearRecordsConfirm(Runnable onCleared) {
+        if (clearRecordsDialog != null) clearRecordsDialog.dismiss();
+        LinearLayout content = dialogContainer();
+        content.addView(dialogPill("确认操作", DANGER_BG, DANGER, DANGER_LINE));
+
+        TextView title = text("清空全部设备记录？", 20, FG);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(10), 0, dp(4));
+        content.addView(title);
+        addDialogText(content, "将删除本机保存的所有扫码记录和自定义设备名称，删除后无法恢复。", MUTED);
+
+        AlertDialog dialog = createStyledDialog(content, DANGER_LINE);
+        clearRecordsDialog = dialog;
+
+        LinearLayout actions = new LinearLayout(this);
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(-1, -2);
+        actLp.topMargin = dp(6);
+        content.addView(actions, actLp);
+        Button cancel = secondaryButton("取消");
+        Button confirm = dangerButton("确认清空");
+        addAction(actions, cancel, 48);
+        addAction(actions, confirm, 48);
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        confirm.setOnClickListener(v -> {
+            recordStore.clearAll();
+            if (onCleared != null) onCleared.run();
+            setStatus("已清空全部设备记录", Tone.IDLE);
+            dialog.dismiss();
+        });
+        dialog.setOnDismissListener(ignored -> {
+            if (clearRecordsDialog == dialog) clearRecordsDialog = null;
+        });
+        dialog.show();
+    }
+
+    private static String categoryName(ScanRecordStore.Category category) {
+        return switch (category) {
+            case PANGGUAI -> "胖乖生活";
+            case XIAOLIAN -> "智慧笑联";
+            case UJING -> "U净洗衣";
+            case OTHER -> "其他二维码";
+        };
+    }
+
+    private static String categoryShortName(ScanRecordStore.Category category) {
+        return switch (category) {
+            case PANGGUAI -> "胖乖";
+            case XIAOLIAN -> "笑联";
+            case UJING -> "U净";
+            case OTHER -> "其他";
+        };
+    }
+
+    private static String categoryMonogram(ScanRecordStore.Category category) {
+        return switch (category) {
+            case PANGGUAI -> "胖";
+            case XIAOLIAN -> "联";
+            case UJING -> "U";
+            case OTHER -> "码";
+        };
+    }
+
+    private static int categoryColor(ScanRecordStore.Category category) {
+        return switch (category) {
+            case PANGGUAI -> SKY_DOT;
+            case XIAOLIAN -> 0xFFA5B4FC;
+            case UJING -> 0xFF34D399;
+            case OTHER -> AMBER_BRIGHT;
+        };
+    }
+
+    private static int categorySoftBg(ScanRecordStore.Category category) {
+        return switch (category) {
+            case PANGGUAI -> 0x2238BDF8;
+            case XIAOLIAN -> 0x26818CF8;
+            case UJING -> 0x2410B981;
+            case OTHER -> 0x24F59E0B;
+        };
+    }
+
+    private static int categorySoftStroke(ScanRecordStore.Category category) {
+        return switch (category) {
+            case PANGGUAI -> 0x5538BDF8;
+            case XIAOLIAN -> 0x55818CF8;
+            case UJING -> 0x5510B981;
+            case OTHER -> 0x55F59E0B;
+        };
+    }
+
+    private GradientDrawable topRoundedShape(int color, int radiusDp, int stroke) {
+        GradientDrawable d = new GradientDrawable();
+        float r = dp(radiusDp);
+        d.setColor(color);
+        d.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
+        if (stroke != 0) d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    private RippleDrawable secondaryTileBg() {
+        return new RippleDrawable(
+            ColorStateList.valueOf(0x3860A5FA),
+            shape(SURFACE_ELEVATED, 18, LINE_STRONG),
+            shape(Color.WHITE, 18, 0));
+    }
+
+    private RippleDrawable gradientTileBg(int topColor, int bottomColor, int rippleColor) {
+        GradientDrawable grad = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM, new int[]{topColor, bottomColor});
+        grad.setCornerRadius(dp(18));
+        grad.setStroke(dp(1), 0x33FFFFFF);
+        return new RippleDrawable(ColorStateList.valueOf(rippleColor), grad, shape(Color.WHITE, 18, 0));
     }
 
     // ── UI 组件工具 ────────────────────────────────────────────────
@@ -1875,6 +2764,85 @@ public final class MainActivity extends ComponentActivity {
 
         void setIconTint(int color) {
             icon.setImageTintList(ColorStateList.valueOf(color));
+        }
+    }
+
+    /** 底部三格精致操作砖（图标在上 + 标签在下 + 可选右上角数量角标） */
+    private final class DockTile extends FrameLayout {
+        private final ImageView icon;
+        private final TextView label;
+        private final TextView badge;
+
+        DockTile(String value, int iconRes, int iconTint, RippleDrawable background) {
+            super(MainActivity.this);
+            setClickable(true);
+            setFocusable(true);
+            setBackground(background);
+
+            LinearLayout inner = new LinearLayout(getContext());
+            inner.setOrientation(LinearLayout.VERTICAL);
+            inner.setGravity(Gravity.CENTER);
+            inner.setPadding(dp(6), dp(8), dp(6), dp(8));
+            addView(inner, new FrameLayout.LayoutParams(-1, -1));
+
+            icon = new ImageView(getContext());
+            icon.setImageResource(iconRes);
+            setIconTint(iconTint);
+            icon.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(21), dp(21));
+            iconLp.bottomMargin = dp(5);
+            inner.addView(icon, iconLp);
+
+            label = text(value, 12, FG);
+            label.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            label.setGravity(Gravity.CENTER);
+            label.setSingleLine(true);
+            label.setEllipsize(TextUtils.TruncateAt.END);
+            label.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            inner.addView(label, new LinearLayout.LayoutParams(-2, -2));
+
+            badge = text("", 10, FG);
+            badge.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            badge.setGravity(Gravity.CENTER);
+            badge.setMinWidth(dp(18));
+            badge.setPadding(dp(5), dp(1), dp(5), dp(1));
+            badge.setBackground(shape(ACCENT, 999, 0x5593C5FD));
+            badge.setVisibility(GONE);
+            badge.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(-2, dp(18), Gravity.TOP | Gravity.END);
+            bLp.setMargins(0, dp(6), dp(7), 0);
+            addView(badge, bLp);
+
+            setContentDescription(value);
+        }
+
+        @Override
+        public CharSequence getAccessibilityClassName() {
+            return Button.class.getName();
+        }
+
+        void setLabel(String value) {
+            label.setText(value);
+            setContentDescription(value);
+        }
+
+        void setLabelColor(int color) {
+            label.setTextColor(color);
+        }
+
+        void setIconTint(int color) {
+            icon.setImageTintList(ColorStateList.valueOf(color));
+        }
+
+        void setBadgeCount(int count) {
+            if (count <= 0) {
+                badge.setVisibility(GONE);
+                setContentDescription(label.getText());
+            } else {
+                badge.setText(count > 99 ? "99+" : String.valueOf(count));
+                badge.setVisibility(VISIBLE);
+                setContentDescription(label.getText() + "，共 " + count + " 条");
+            }
         }
     }
 

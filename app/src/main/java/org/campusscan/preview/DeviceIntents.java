@@ -9,17 +9,48 @@ import android.nfc.NdefRecord;
 import android.nfc.NfcAdapter;
 import android.os.Parcelable;
 import java.io.UnsupportedEncodingException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.regex.Pattern;
 
-/** Fixed external routes only; never use a component or app id supplied by a QR. */
+/** Never use a component or app id supplied by a QR. */
 public final class DeviceIntents {
+    static final String PANGGUAI_PACKAGE = "com.qiekj.user";
     static final String XIAOLIAN_PACKAGE = "com.xiaolian.prometheus";
+    private static final Pattern WEB_INVALID_CHARS = Pattern.compile("[\\s\\p{Cntrl}]");
     private static final Pattern UJING_LANDING = Pattern.compile(
         "ujing://washer/(program\\.js\\?type=[12]&deviceId=[A-Za-z0-9_-]{8,64}|orderDetail\\.js\\?orderId=[A-Za-z0-9_-]{4,64})");
 
     private DeviceIntents() {}
+
+    static URI parseWebUrl(String raw) {
+        if (raw == null || raw.length() > 2048 || raw.trim().isEmpty()
+                || WEB_INVALID_CHARS.matcher(raw).find()) return null;
+        try {
+            URI uri = new URI(raw);
+            if (!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme())) {
+                return null;
+            }
+            return uri.getHost() == null || uri.getHost().isEmpty() ? null : uri;
+        } catch (URISyntaxException invalid) {
+            return null;
+        }
+    }
+
+    public static boolean isWebUrl(String raw) {
+        return parseWebUrl(raw) != null;
+    }
+
+    public static Intent forWebUrl(String raw) {
+        if (!isWebUrl(raw)) throw new IllegalArgumentException("不支持的网页链接");
+        return new Intent(Intent.ACTION_VIEW, Uri.parse(raw.trim())).addCategory(Intent.CATEGORY_BROWSABLE);
+    }
+
+    public static Intent forPangguaiApp(PackageManager packages) {
+        return packages == null ? null : packages.getLaunchIntentForPackage(PANGGUAI_PACKAGE);
+    }
 
     public static Intent forUjingLanding(String landingUrl) {
         return new Intent(Intent.ACTION_VIEW, Uri.parse(ujingIndexUri(landingUrl)))
