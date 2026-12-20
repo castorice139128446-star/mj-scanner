@@ -5,6 +5,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.net.Uri;
 import com.google.android.gms.tasks.TaskCompletionSource;
 import com.google.mlkit.common.internal.CommonComponentRegistrar;
@@ -50,7 +51,11 @@ public class PhotoQrDecoderTest {
     private static final String TEXT = "https://example.org/qr/12345";
 
     private static Bitmap qr(int moduleSize, int margin, int ink, int paper) throws WriterException {
-        BitMatrix matrix = new QRCodeWriter().encode(TEXT, BarcodeFormat.QR_CODE, 1, 1,
+        return qr(TEXT, moduleSize, margin, ink, paper);
+    }
+
+    private static Bitmap qr(String text, int moduleSize, int margin, int ink, int paper) throws WriterException {
+        BitMatrix matrix = new QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 1, 1,
                 Map.of(EncodeHintType.MARGIN, margin));
         int size = matrix.getWidth() * moduleSize;
         int[] pixels = new int[size * size];
@@ -168,6 +173,33 @@ public class PhotoQrDecoderTest {
         } finally {
             gray.recycle();
             source.recycle();
+        }
+    }
+
+    @Test public void zxingFallbackFindsBothCodesWithoutPrimaryScanner() throws Exception {
+        assertTwoCodes(Color.BLACK, Color.WHITE);
+        assertTwoCodes(Color.WHITE, Color.BLACK);
+    }
+
+    private static void assertTwoCodes(int ink, int paper) throws Exception {
+        String second = "https://example.org/qr/67890";
+        Bitmap left = qr(8, 4, Color.BLACK, Color.WHITE);
+        Bitmap right = qr(second, 8, 4, ink, paper);
+        Bitmap photo = solid(760, 400, Color.WHITE);
+        try {
+            Canvas canvas = new Canvas(photo);
+            canvas.drawBitmap(left, 30, 30, null);
+            canvas.drawBitmap(right, 440, 80, null);
+            DecodeResult result = decodeBitmap(photo, null, () -> false);
+            assertEquals(Status.FOUND, result.status());
+            assertTrue(result.hasMultiple());
+            assertEquals(2, result.rawValues().size());
+            assertTrue(result.rawValues().containsAll(List.of(TEXT, second)));
+            assertEquals(result.rawValue(), decodeWithZxing(photo));
+        } finally {
+            photo.recycle();
+            left.recycle();
+            right.recycle();
         }
     }
 
@@ -482,6 +514,7 @@ public class PhotoQrDecoderTest {
                 barcode(null, "first", null),
                 barcode(null, " ", null));
         assertEquals("second", BarcodeSelector.selectBest(codes, 100, 100));
+        assertEquals(" first ", BarcodeSelector.selectBest(codes, 100, 100, new RectF(0, 0, 15, 15)));
         TaskCompletionSource<List<Barcode>> task = new TaskCompletionSource<>();
         task.setResult(codes);
         AtomicInteger calls = new AtomicInteger();

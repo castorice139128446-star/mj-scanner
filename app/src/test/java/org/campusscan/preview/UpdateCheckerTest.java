@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public final class UpdateCheckerTest {
@@ -71,6 +72,35 @@ public final class UpdateCheckerTest {
         assertEquals(UNIVERSAL.downloadUrl(), result.downloadUrl());
         assertEquals("通用全架构版", result.assetLabel());
         assertEquals(UNIVERSAL.sha256(), result.assetSha256());
+    }
+
+    @Test
+    public void arm64OnlyManifestOnX86FallsBackToWebsite() {
+        String[] abis = {"x86_64"};
+        UpdateChecker.Manifest manifest = new UpdateChecker.Manifest(
+            "v1.3.2", 24, "", UpdateChecker.WEBSITE_URL, List.of(ARM64)
+        );
+        assertNull(UpdateChecker.selectAsset(manifest.assets(), abis));
+        UpdateChecker.Result result = UpdateChecker.evaluate(manifest, 23, abis);
+        assertEquals(UpdateChecker.Status.UPDATE_AVAILABLE, result.status());
+        assertEquals(UpdateChecker.WEBSITE_URL, result.downloadUrl());
+        assertEquals("官网下载页", result.assetLabel());
+        assertEquals("", result.assetSha256());
+        assertEquals(0L, result.assetSize());
+    }
+
+    @Test
+    public void fallbackSkipsIncompatibleSplitsButAllowsGenericAndMatchingApks() {
+        UpdateChecker.Asset generic = new UpdateChecker.Asset("scanner.apk", 1, "", GITHUB_URL);
+        for (String abi : List.of("ARM64", "arm64-v8a", "armeabi-v7a", "x86_64")) {
+            UpdateChecker.Asset split = new UpdateChecker.Asset("scanner-" + abi + ".apk", 1, "", GITHUB_URL);
+            assertNull(UpdateChecker.selectAsset(List.of(split), null));
+            assertEquals(generic, UpdateChecker.selectAsset(List.of(split, generic), new String[]{"x86"}));
+        }
+        UpdateChecker.Asset x86 = new UpdateChecker.Asset("scanner-x86.apk", 1, "", GITHUB_URL);
+        assertNull(UpdateChecker.selectAsset(List.of(x86), new String[]{"x86_64"}));
+        assertEquals(x86, UpdateChecker.selectAsset(List.of(ARM64, x86), new String[]{"x86"}));
+        assertEquals(UNIVERSAL, UpdateChecker.selectAsset(List.of(x86, UNIVERSAL), new String[]{"x86"}));
     }
 
     @Test

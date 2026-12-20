@@ -1,6 +1,7 @@
 package org.campusscan.preview;
 
 import android.graphics.Rect;
+import android.graphics.RectF;
 import java.util.Arrays;
 import java.util.List;
 import org.campusscan.preview.BarcodeSelector.Candidate;
@@ -9,6 +10,7 @@ import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 
+import static org.campusscan.preview.BarcodeSelector.mapViewfinderToImage;
 import static org.campusscan.preview.BarcodeSelector.selectBestCandidate;
 import static org.junit.Assert.*;
 
@@ -17,6 +19,35 @@ import static org.junit.Assert.*;
 public class BarcodeSelectorTest {
     private static Candidate at(String value, int x, int y, int radius) {
         return new Candidate(value, new Rect(x - radius, y - radius, x + radius, y + radius));
+    }
+
+    @Test public void highViewfinderBeatsFrameCenterAfterHorizontalCrop() {
+        RectF finder = new RectF(55, 182.5f, 305, 432.5f);
+        RectF target = mapViewfinderToImage(finder, 360, 800, 480, 640);
+        assertEquals(new RectF(140, 146, 340, 346), target);
+        List<Candidate> codes = List.of(at("frame", 240, 320, 40), at("finder", 240, 246, 10));
+        assertEquals("finder", selectBestCandidate(codes, 480, 640, target));
+        assertEquals("frame", selectBestCandidate(codes, 480, 640, null));
+        assertEquals("frame", selectBestCandidate(codes, 480, 640, new RectF()));
+    }
+
+    @Test public void insideCornerBeatsCloserCodeOnExcludedRightEdge() {
+        RectF target = new RectF(10, 20, 50, 100);
+        assertEquals("inside", selectBestCandidate(List.of(at("edge", 50, 60, 10),
+                at("inside", 10, 20, 2)), 100, 120, target));
+    }
+
+    @Test public void mappingHandlesVerticalCropClippingAndInvalidInputs() {
+        RectF box = new RectF(-20, 0, 220, 100);
+        assertEquals(new RectF(0, 75, 100, 125), mapViewfinderToImage(box, 200, 100, 100, 200));
+        assertEquals(new RectF(-20, 0, 220, 100), box);
+        assertNull(mapViewfinderToImage(new RectF(200, 0, 300, 100), 200, 100, 100, 200));
+        assertNull(mapViewfinderToImage(null, 200, 100, 100, 200));
+        assertNull(mapViewfinderToImage(new RectF(), 200, 100, 100, 200));
+        assertNull(mapViewfinderToImage(box, 0, 100, 100, 200));
+        assertNull(mapViewfinderToImage(box, 200, -1, 100, 200));
+        assertNull(mapViewfinderToImage(box, 200, 100, 0, 200));
+        assertNull(mapViewfinderToImage(box, 200, 100, 100, -1));
     }
 
     @Test public void centerBeatsEarlierLargeEdgeAndNearCenterCodes() {

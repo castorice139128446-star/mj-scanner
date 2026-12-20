@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class UpdateChecker {
@@ -38,6 +39,7 @@ final class UpdateChecker {
     private static final int MAX_APK_BYTES = 40 * 1024 * 1024;
     private static final int MAX_REDIRECTS = 5;
     private static final Pattern SHA256 = Pattern.compile("[a-fA-F0-9]{64}");
+    private static final Pattern APK_ABI = Pattern.compile("arm64-v8a|arm64|armeabi-v7a|x86_64|x86");
     private static final String PRIMARY_ORIGIN = "https://laodakebiao.top/";
     private static final String FALLBACK_ORIGIN = "https://laoda-schedule-ykflsl06.edgeone.dev/";
     private static final String DOWNLOAD_ERROR = "无法下载更新，请检查网络后重试";
@@ -173,9 +175,6 @@ final class UpdateChecker {
 
     static Asset selectAsset(List<Asset> assets, String[] supportedAbis) {
         if (assets == null || assets.isEmpty()) return null;
-        boolean supportsArm64 = supportedAbis != null
-            && Arrays.stream(supportedAbis).anyMatch("arm64-v8a"::equalsIgnoreCase);
-
         Asset arm64 = null;
         Asset universal = null;
         Asset fallback = null;
@@ -183,14 +182,25 @@ final class UpdateChecker {
             if (asset == null || !isTrustedHttpsUrl(asset.downloadUrl())) continue;
             String lower = asset.name() == null ? "" : asset.name().toLowerCase(Locale.ROOT);
             if (!lower.endsWith(".apk")) continue;
+            if (!matchesDeviceAbis(lower, supportedAbis)) continue;
             if (fallback == null) fallback = asset;
             if (lower.contains("arm64-v8a") && arm64 == null) arm64 = asset;
             if (lower.contains("universal") && universal == null) universal = asset;
         }
-        if (supportsArm64 && arm64 != null) return arm64;
+        if (arm64 != null) return arm64;
         if (universal != null) return universal;
-        if (supportsArm64 && fallback != null) return fallback;
         return fallback;
+    }
+
+    private static boolean matchesDeviceAbis(String filename, String[] supportedAbis) {
+        Matcher matcher = APK_ABI.matcher(filename);
+        while (matcher.find()) {
+            String abi = matcher.group().equals("arm64") ? "arm64-v8a" : matcher.group();
+            if (supportedAbis == null || Arrays.stream(supportedAbis).noneMatch(abi::equalsIgnoreCase)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static boolean isTrustedHttpsUrl(String rawUrl) {

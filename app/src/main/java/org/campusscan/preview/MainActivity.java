@@ -55,6 +55,7 @@ import com.google.mlkit.vision.common.InputImage;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.*;
@@ -96,12 +97,20 @@ public final class MainActivity extends ComponentActivity {
     private static final String UPDATE_PREFS = "mj_updates";
     private static final String KEY_IGNORED_VERSION = "ignored_version_code";
     private static final String KEY_INSTALL_PERMISSION_UPDATE = "install_permission_update";
+    private static final String KEY_PENDING_PHOTO_URI = "pending_photo_uri";
+    private static final String KEY_PENDING_PHOTO_ERROR = "pending_photo_error";
+    private static final String KEY_MULTI_QR_VALUES = "multi_qr_values";
+    private static final String KEY_SHORTCUT_GUIDE_RECORD_ID = "shortcut_guide_record_id";
+    private static final String KEY_SHORTCUT_GUIDE_RETURNED = "shortcut_guide_returned";
+    private static final String KEY_SHORTCUT_GUIDE_MODE = "shortcut_guide_mode";
+    private static final String KEY_SHORTCUT_GUIDE_FORCE = "shortcut_guide_force";
     private static final String IN_APP_UPDATE_PREFIX = "mj-scanner-update-";
     private static final String APK_MIME = "application/vnd.android.package-archive";
     // Share a queue across Activity recreation so cleanup and downloads cannot race.
     private static final Executor UPDATE_FILES = Executors.newSingleThreadExecutor();
 
     private enum Tone { IDLE, ACCENT, OK, WARN }
+    private record ScanLayout(RectF box, int width, int height) {}
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final ExecutorService photoExecutor = Executors.newSingleThreadExecutor();
@@ -131,11 +140,16 @@ public final class MainActivity extends ComponentActivity {
 
     private Camera camera;
     private ProcessCameraProvider provider;
+    private UseCase boundPreview, boundAnalysis;
+    private volatile ScanLayout scanLayout;
     private DeviceCode recoveryCode;
     private String recoveryRaw;
+    private DeviceCode busyUjingCode;
+    private String busyUjingRaw;
     private String returnNotice;
     private UjingAuthStore ujingAuth;
-    private ScanRecordStore recordStore;
+    // A queued shortcut task can outlive its Activity. Keep all writes on one store lock.
+    private static ScanRecordStore recordStore;
     private SharedPreferences updatePrefs;
     private AlertDialog ujingDialog, otherQrDialog, multiQrDialog, renameDialog, deleteRecordDialog,
         clearRecordsDialog, qrShareDialog, shortcutPermissionDialog, feedbackDialog;
@@ -150,11 +164,22 @@ public final class MainActivity extends ComponentActivity {
     private volatile boolean torch;
     private boolean starting, returningFromTarget, askedPermission;
     private volatile int photoGeneration;
+    private Uri activePhotoUri;
+    private Runnable deferredPhotoResult;
+    private String activePhotoReadError;
+    private ArrayList<String> activeMultiQrValues;
     private String pendingQuickTagRecordId;
     private String pendingShortcutId;
     private int pinRequestGeneration;
+    private String dispatchingPinRecordId;
     private String pendingPinShortcutId;
+    private boolean pendingForceRepin;
     private boolean pinLeftForeground;
+    private boolean pinFromRecordsSheet;
+    private String shortcutGuideRecordId;
+    private String shortcutGuideMode;
+    private boolean shortcutGuideForce;
+    private boolean shortcutGuideReturnedFromSettings;
     private TextView shortcutGuideMessage;
     private Button shortcutGuidePrimary;
     private Runnable shortcutGuideRetry;
@@ -164,33 +189,29 @@ public final class MainActivity extends ComponentActivity {
     private boolean focusHintBusy;
     private int focusGeneration;
     private int bottomSystemInset;
-    private int currentVersionCode = 23;
-    private String currentVersionName = "1.3.1";
+    private int currentVersionCode = 24;
+    private String currentVersionName = "1.3.2";
 
     private final BroadcastReceiver pinSuccessReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (isDestroyed() || isFinishing() || intent == null) return;
             String id = intent.getStringExtra(DeviceShortcutManager.EXTRA_SHORTCUT_ID);
-            if (id == null || !id.equals(pendingPinShortcutId)) return;
+            if (id == null || id.isEmpty()) return;
+            // A launcher can send its broadcast before the worker posts REQUESTED.
+            if (!id.equals(pendingPinShortcutId)) {
+                if (dispatchingPinRecordId == null) return;
+                ScanRecordStore.ScanRecord pinned = recordStore.findByShortcutId(id);
+                if (pinned == null || !dispatchingPinRecordId.equals(pinned.id())) return;
+            }
             finishShortcutPin(id);
         }
     };
 
     private final ActivityResultLauncher<Intent> shortcutPermissionLauncher = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), ignored -> {
-            AlertDialog guide = shortcutPermissionDialog;
-            if (guide != null && guide.isShowing() && shortcutGuideMessage != null && shortcutGuidePrimary != null) {
-                shortcutGuideMessage.setText("已从系统设置返回。如已将「桌面快捷方式」设为允许，点下方「重试添加到桌面」即可创建图标。");
-                shortcutGuideMessage.setTextColor(0xFF6EE7B7);
-                shortcutGuidePrimary.setText("重试添加到桌面");
-                shortcutGuidePrimary.setOnClickListener(v -> {
-                    if (guide != shortcutPermissionDialog || !guide.isShowing()) return;
-                    Runnable retry = shortcutGuideRetry;
-                    guide.dismiss();
-                    if (retry != null) retry.run();
-                });
-            }
+            shortcutGuideReturnedFromSettings = true;
+            applyShortcutGuideReturnedState();
         });
 
     private final ActivityResultLauncher<Intent> installPermissionLauncher = registerForActivityResult(
@@ -235,7 +256,7 @@ public final class MainActivity extends ComponentActivity {
         askedPermission = state != null && state.getBoolean("askedCamera");
         captchaReadyAt = state == null ? 0 : state.getLong("captchaReadyAt");
         ujingAuth = new UjingAuthStore(this);
-        recordStore = new ScanRecordStore(this);
+        if (recordStore == null) recordStore = new ScanRecordStore(getApplicationContext());
         updatePrefs = getSharedPreferences(UPDATE_PREFS, MODE_PRIVATE);
         loadPackageVersion();
         File updatesDir = new File(getCacheDir(), "updates");
@@ -252,6 +273,7 @@ public final class MainActivity extends ComponentActivity {
         ContextCompat.registerReceiver(this, pinSuccessReceiver,
             new IntentFilter(DeviceShortcutManager.ACTION_PIN_SUCCESS), ContextCompat.RECEIVER_NOT_EXPORTED);
         pinReceiverRegistered = true;
+        boolean restoredBlockingFlow = false;
         if (state != null) {
             UpdateChecker.Result awaitingPermission = BundleCompat.getSerializable(
                 state, KEY_INSTALL_PERMISSION_UPDATE, UpdateChecker.Result.class);
@@ -260,14 +282,44 @@ public final class MainActivity extends ComponentActivity {
                 refreshUpdateBadge(false);
                 showUpdateDialog(awaitingPermission);
                 if (updateDialog != null) updateDialog.showPermissionPrompt();
+                restoredBlockingFlow = true;
+            }
+            ArrayList<String> savedMulti = state.getStringArrayList(KEY_MULTI_QR_VALUES);
+            String savedPhoto = state.getString(KEY_PENDING_PHOTO_URI);
+            String savedGuideRecordId = state.getString(KEY_SHORTCUT_GUIDE_RECORD_ID);
+            boolean savedGuideReturned = state.getBoolean(KEY_SHORTCUT_GUIDE_RETURNED);
+            if (!restoredBlockingFlow && savedMulti != null && savedMulti.size() > 1) {
+                showMultiQrPicker(savedMulti);
+                restoredBlockingFlow = true;
+            } else if (!restoredBlockingFlow && savedPhoto != null && !savedPhoto.isEmpty()) {
+                String savedError = state.getString(KEY_PENDING_PHOTO_ERROR, "图片无法读取，请重新选择照片");
+                scanPhoto(Uri.parse(savedPhoto), savedError);
+                restoredBlockingFlow = true;
+            } else if (!restoredBlockingFlow && savedGuideRecordId != null && !savedGuideRecordId.isEmpty()) {
+                ScanRecordStore.ScanRecord rec = recordStore.findById(savedGuideRecordId);
+                if (rec != null) {
+                    String mode = state.getString(KEY_SHORTCUT_GUIDE_MODE, "permission");
+                    if ("pinned".equals(mode)) {
+                        showAlreadyPinnedDialog(rec);
+                    } else {
+                        showShortcutPermissionDialog(rec, "unsupported".equals(mode),
+                            state.getBoolean(KEY_SHORTCUT_GUIDE_FORCE));
+                    }
+                    if (savedGuideReturned && "permission".equals(mode)) {
+                        shortcutGuideReturnedFromSettings = true;
+                        applyShortcutGuideReturnedState();
+                    }
+                    restoredBlockingFlow = true;
+                }
             }
         }
         boolean handledDirectLaunch = state == null && handleLaunchIntent(getIntent());
-        if (!handledDirectLaunch && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+        if (!handledDirectLaunch && !restoredBlockingFlow
+                && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera();
         }
-        DeviceShortcutManager.syncDynamicShortcuts(this, recordStore);
-        if (!handledDirectLaunch) checkForUpdates(false);
+        DeviceShortcutManager.syncDynamicShortcutsAsync(this, recordStore);
+        if (!handledDirectLaunch && !restoredBlockingFlow) checkForUpdates(false);
     }
 
     @Override
@@ -312,6 +364,10 @@ public final class MainActivity extends ComponentActivity {
 
     private void prepareDirectLaunch() {
         ++photoGeneration;
+        deferredPhotoResult = null;
+        activePhotoUri = null;
+        activePhotoReadError = null;
+        activeMultiQrValues = null;
         paused = true;
         pendingShortcutId = null;
         pendingQuickTagRecordId = null;
@@ -338,6 +394,7 @@ public final class MainActivity extends ComponentActivity {
         otherQrDialog = null;
         if (multiQrDialog != null) multiQrDialog.dismiss();
         multiQrDialog = null;
+        activeMultiQrValues = null;
         if (ujingDialog != null) ujingDialog.dismiss();
         ujingDialog = null;
         if (ujingForm != null) ujingForm.cancelTimer();
@@ -350,6 +407,8 @@ public final class MainActivity extends ComponentActivity {
         qrShareDialog = null;
         if (shortcutPermissionDialog != null) shortcutPermissionDialog.dismiss();
         shortcutPermissionDialog = null;
+        shortcutGuideRecordId = null;
+        shortcutGuideReturnedFromSettings = false;
         shortcutGuideMessage = null;
         shortcutGuidePrimary = null;
         shortcutGuideRetry = null;
@@ -371,7 +430,8 @@ public final class MainActivity extends ComponentActivity {
 
     private boolean hasBlockingModal() {
         return ujingDialog != null || otherQrDialog != null || multiQrDialog != null
-            || recordsSheet != null || renameDialog != null || updateDialog != null || feedbackDialog != null;
+            || recordsSheet != null || renameDialog != null || shortcutPermissionDialog != null
+            || updateDialog != null || feedbackDialog != null;
     }
 
     private void loadPackageVersion() {
@@ -504,7 +564,11 @@ public final class MainActivity extends ComponentActivity {
         scanArea.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             int top = safe.getTop() + t;
             finder.setScanBounds(safe.getLeft() + l, top, safe.getLeft() + r, safe.getTop() + b);
-            if (finder.box.isEmpty()) return;
+            if (finder.box.isEmpty()) {
+                scanLayout = null;
+                return;
+            }
+            scanLayout = new ScanLayout(new RectF(finder.box), preview.getWidth(), preview.getHeight());
             setScanControlTop(scanHintRow, Math.round(finder.box.bottom - top) + dp(14));
             setScanControlTop(cameraButton, Math.round(finder.box.centerY() - top) - dp(26));
         });
@@ -727,7 +791,7 @@ public final class MainActivity extends ComponentActivity {
         if (recordStore == null) return;
         if (recordsTile != null) recordsTile.setBadgeCount(recordStore.count());
         rebuildPinnedBar();
-        if (syncShortcuts) DeviceShortcutManager.syncDynamicShortcuts(this, recordStore);
+        if (syncShortcuts) DeviceShortcutManager.syncDynamicShortcutsAsync(this, recordStore);
     }
 
     private void rebuildPinnedBar() {
@@ -824,6 +888,8 @@ public final class MainActivity extends ComponentActivity {
     private void hideInlineBanners() {
         if (quickTagBar != null) quickTagBar.setVisibility(View.GONE);
         if (ujingBusyBar != null) ujingBusyBar.setVisibility(View.GONE);
+        busyUjingCode = null;
+        busyUjingRaw = null;
     }
 
     private void showQuickTagPrompt(ScanRecordStore.ScanRecord record) {
@@ -875,6 +941,8 @@ public final class MainActivity extends ComponentActivity {
 
     private void showUjingBusyAlternatives(DeviceCode currentCode, String currentRaw) {
         if (ujingBusyBar == null) return;
+        busyUjingCode = currentCode;
+        busyUjingRaw = currentRaw;
         ujingBusyBar.removeAllViews();
         List<ScanRecordStore.ScanRecord> others = recordStore.listOtherUjing(currentRaw, 2);
 
@@ -889,20 +957,49 @@ public final class MainActivity extends ComponentActivity {
         ujingBusyBar.addView(requery, rLp);
 
         for (ScanRecordStore.ScanRecord alt : others) {
-            Button tryAlt = tintedButton("试试 " + briefMessage(alt.displayName(), 7),
+            final String altId = alt.id();
+            Button tryAlt = tintedButton(ujingBusyAltLabel(alt),
                 0xFF122C2A, 0xFF6EE7B7, 0x6610B981);
             tryAlt.setTextSize(12);
             tryAlt.setSingleLine(true);
             tryAlt.setEllipsize(TextUtils.TruncateAt.END);
             tryAlt.setPadding(dp(10), 0, dp(10), 0);
             tryAlt.setOnClickListener(v -> {
-                if (!paused) dispatchScannedRaw(alt.rawCode(), false);
+                if (paused) return;
+                ScanRecordStore.ScanRecord fresh = recordStore.findById(altId);
+                if (fresh == null) {
+                    refreshUjingBusyBarIfVisible();
+                    setStatus("该设备记录已删除", Tone.WARN);
+                    return;
+                }
+                dispatchScannedRaw(fresh.rawCode(), false);
             });
             LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(0, dp(40), 1f);
             aLp.setMargins(dp(3), 0, dp(3), 0);
             ujingBusyBar.addView(tryAlt, aLp);
         }
         ujingBusyBar.setVisibility(View.VISIBLE);
+    }
+
+    private void refreshUjingBusyBarIfVisible() {
+        if (ujingBusyBar != null && ujingBusyBar.getVisibility() == View.VISIBLE && busyUjingCode != null) {
+            showUjingBusyAlternatives(busyUjingCode, busyUjingRaw);
+        }
+    }
+
+    private static String ujingBusyAltLabel(ScanRecordStore.ScanRecord alt) {
+        if (alt.hasCustomName()) {
+            return "试试 " + briefMessage(alt.displayName(), 9);
+        }
+        try {
+            DeviceCode parsed = DeviceCode.parse(alt.rawCode());
+            String id = parsed.id;
+            if (id.length() >= 4) return "试试 " + id.substring(id.length() - 4);
+        } catch (IllegalArgumentException ignored) {
+            // Fallback below.
+        }
+        String name = alt.displayName();
+        return name.length() >= 4 ? "试试 " + name.substring(name.length() - 4) : "试试 " + name;
     }
 
     private void toggleRecordPin(ScanRecordStore.ScanRecord record, Runnable onChanged) {
@@ -924,70 +1021,167 @@ public final class MainActivity extends ComponentActivity {
 
     private void invalidatePinRequest() {
         ++pinRequestGeneration;
+        dispatchingPinRecordId = null;
         pendingPinShortcutId = null;
+        pendingForceRepin = false;
         pinLeftForeground = false;
     }
 
     private void finishShortcutPin(String id) {
+        boolean repin = pendingForceRepin;
         invalidatePinRequest();
         ScanRecordStore.ScanRecord current = recordStore.findByShortcutId(id);
         if (current == null) return;
         if (shortcutPermissionDialog != null) shortcutPermissionDialog.dismiss();
-        String message = "已将「" + current.displayName() + "」添加到桌面";
-        setStatus(message, Tone.OK);
+        // Android can acknowledge an existing pin before the new confirmation UI is accepted.
+        String message = repin ? "已向当前桌面发送「" + current.displayName() + "」的添加请求"
+            : "已将「" + current.displayName() + "」添加到桌面";
+        setStatus(message, repin ? Tone.IDLE : Tone.OK);
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
     }
 
     private void pinRecordToHomeScreen(ScanRecordStore.ScanRecord record) {
+        pinRecordToHomeScreen(record, false);
+    }
+
+    private void pinRecordToHomeScreen(ScanRecordStore.ScanRecord record, boolean forceRepin) {
         if (record == null || isDestroyed() || isFinishing()) return;
         invalidatePinRequest();
+        final int generation = pinRequestGeneration;
+        dispatchingPinRecordId = record.id();
+        pendingForceRepin = forceRepin;
+        pinFromRecordsSheet = recordsSheet != null && recordsSheet.dialog.isShowing();
 
-        DeviceShortcutManager.PinRequestStatus result =
-            DeviceShortcutManager.requestPinShortcut(this, recordStore, record, true);
-        ScanRecordStore.ScanRecord updated = recordStore.findById(record.id());
-        if (updated == null) return;
+        DeviceShortcutManager.requestPinShortcutAsync(this, recordStore, record, true, forceRepin, dispatch -> {
+            if (isDestroyed() || isFinishing() || generation != pinRequestGeneration) return;
+            dispatchingPinRecordId = null;
+            ScanRecordStore.ScanRecord updated = recordStore.findById(record.id());
+            if (updated == null) return;
+            if (dispatch.record() != null && !dispatch.record().shortcutId().isEmpty()
+                    && !updated.shortcutId().equals(dispatch.record().shortcutId())) return;
 
-        switch (result) {
-            case ALREADY_PINNED -> {
-                setStatus("「" + updated.displayName() + "」已在桌面上", Tone.OK);
-                Toast.makeText(this, "「" + updated.displayName() + "」已在桌面快捷方式中", Toast.LENGTH_SHORT).show();
-            }
-            case PERMISSION_DENIED, FAILED -> showShortcutPermissionDialog(updated, false);
-            case UNSUPPORTED -> showShortcutPermissionDialog(updated, true);
-            case REQUESTED -> {
-                pendingPinShortcutId = updated.shortcutId();
-                final int generation = pinRequestGeneration;
-                // 小米澎湃OS / ColorOS / OriginOS 未开「桌面快捷方式」权限时会静默吞掉请求而不弹窗；
-                // 延迟核查是否弹出过系统框、收到回调或已静默写入，避免用户误以为按钮无反应。
-                if (rootView != null) {
-                    rootView.postDelayed(() -> verifyShortcutPinOutcome(generation), 850);
+            switch (dispatch.status()) {
+                case ALREADY_PINNED -> showAlreadyPinnedDialog(updated);
+                case PERMISSION_DENIED, FAILED -> showShortcutPermissionDialog(updated, false, forceRepin);
+                case UNSUPPORTED -> showShortcutPermissionDialog(updated, true, false);
+                case REQUESTED -> {
+                    pendingPinShortcutId = updated.shortcutId();
+                    // A previous launcher's pin cannot confirm the new request.
+                    if (forceRepin) return;
+                    // 小米澎湃OS / ColorOS / OriginOS 未开「桌面快捷方式」权限时会静默吞掉请求而不弹窗；
+                    // 延迟核查是否弹出过系统框、收到回调或已静默写入，避免用户误以为按钮无反应。
+                    if (rootView != null) {
+                        rootView.postDelayed(() -> verifyShortcutPinOutcome(generation), 850);
+                    }
                 }
             }
-        }
+        });
+    }
+
+    private void showAlreadyPinnedDialog(ScanRecordStore.ScanRecord record) {
+        if (isDestroyed() || isFinishing()) return;
+        if (shortcutPermissionDialog != null) shortcutPermissionDialog.dismiss();
+        boolean standalone = recordsSheet == null;
+        if (standalone) paused = true;
+
+        LinearLayout content = dialogContainer();
+        content.addView(dialogPill("已在桌面", OK_SOFT, 0xFF6EE7B7, 0x5510B981));
+
+        TextView title = text("「" + record.displayName() + "」已在桌面", 19, FG);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(10), 0, dp(4));
+        content.addView(title);
+        addDialogText(content, "系统记录显示该快捷方式已添加。如果你更换了手机桌面或找不到图标，可以点「仍然添加」向当前桌面再发一次请求。", MUTED);
+
+        AlertDialog dialog = createStyledDialog(content, 0x5510B981);
+        shortcutPermissionDialog = dialog;
+        shortcutGuideRecordId = record.id();
+        shortcutGuideMode = "pinned";
+        shortcutGuideForce = false;
+        shortcutGuideReturnedFromSettings = false;
+
+        LinearLayout actions = new LinearLayout(this);
+        content.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+        Button close = secondaryButton("知道了");
+        Button repin = primaryButton("仍然添加");
+        addAction(actions, close, 48);
+        addAction(actions, repin, 48);
+        close.setOnClickListener(v -> dialog.dismiss());
+        repin.setOnClickListener(v -> {
+            dialog.dismiss();
+            ScanRecordStore.ScanRecord latest = recordStore.findById(record.id());
+            if (latest != null) pinRecordToHomeScreen(latest, true);
+        });
+        dialog.setOnDismissListener(ignored -> {
+            if (shortcutPermissionDialog == dialog) {
+                shortcutPermissionDialog = null;
+                if (standalone && recordsSheet == null && !returningFromTarget && !hasBlockingModal()) {
+                    resumeScanning();
+                }
+            }
+        });
+        dialog.show();
     }
 
     private void verifyShortcutPinOutcome(int generation) {
         if (isDestroyed() || isFinishing() || generation != pinRequestGeneration) return;
         ScanRecordStore.ScanRecord record = recordStore.findByShortcutId(pendingPinShortcutId);
-        if (record == null || recordsSheet == null || !recordsSheet.dialog.isShowing()) {
+        if (record == null) {
             invalidatePinRequest();
             return;
         }
-        if (DeviceShortcutManager.isAlreadyPinned(this, record)) {
-            finishShortcutPin(record.shortcutId());
+        if (pinFromRecordsSheet && (recordsSheet == null || !recordsSheet.dialog.isShowing())) {
+            invalidatePinRequest();
             return;
         }
-        // 如果已弹出系统确认页（Activity 进入过后台）则交由系统确认页处理，不误弹权限引导。
-        if (pinLeftForeground || !foreground) return;
-        Window sheetWindow = recordsSheet.dialog.getWindow();
-        if (sheetWindow == null || !sheetWindow.getDecorView().hasWindowFocus()) return;
-        // Keep the ID so a delayed launcher success can still dismiss the guide.
-        showShortcutPermissionDialog(record, false);
+        Context appContext = getApplicationContext();
+        DeviceShortcutManager.SHORTCUT_EXECUTOR.execute(() -> {
+            boolean pinnedNow = DeviceShortcutManager.isAlreadyPinned(appContext, record);
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing() || generation != pinRequestGeneration) return;
+                if (pinnedNow) {
+                    finishShortcutPin(record.shortcutId());
+                    return;
+                }
+                if (pinFromRecordsSheet && (recordsSheet == null || !recordsSheet.dialog.isShowing())) {
+                    invalidatePinRequest();
+                    return;
+                }
+                // 如果已弹出系统确认页（Activity 进入过后台）则交由系统确认页处理，不误弹权限引导。
+                if (pinLeftForeground || !foreground) return;
+                if (pinFromRecordsSheet) {
+                    Window sheetWindow = recordsSheet.dialog.getWindow();
+                    if (sheetWindow == null || !sheetWindow.getDecorView().hasWindowFocus()) return;
+                } else if (!hasWindowFocus()) {
+                    return;
+                }
+                // Keep the ID so a delayed launcher success can still dismiss the guide.
+                showShortcutPermissionDialog(record, false, false);
+            });
+        });
     }
 
-    private void showShortcutPermissionDialog(ScanRecordStore.ScanRecord record, boolean unsupported) {
+    private void applyShortcutGuideReturnedState() {
+        AlertDialog guide = shortcutPermissionDialog;
+        if (guide != null && guide.isShowing() && shortcutGuideMessage != null && shortcutGuidePrimary != null) {
+            shortcutGuideMessage.setText("已从系统设置返回。如已将「桌面快捷方式」设为允许，点下方「重试添加到桌面」即可创建图标。");
+            shortcutGuideMessage.setTextColor(0xFF6EE7B7);
+            shortcutGuidePrimary.setText("重试添加到桌面");
+            shortcutGuidePrimary.setOnClickListener(v -> {
+                if (guide != shortcutPermissionDialog || !guide.isShowing()) return;
+                Runnable retry = shortcutGuideRetry;
+                guide.dismiss();
+                if (retry != null) retry.run();
+            });
+        }
+    }
+
+    private void showShortcutPermissionDialog(ScanRecordStore.ScanRecord record, boolean unsupported,
+                                               boolean forceRepin) {
         if (isDestroyed() || isFinishing()) return;
         if (shortcutPermissionDialog != null) shortcutPermissionDialog.dismiss();
+        boolean standalone = recordsSheet == null;
+        if (standalone) paused = true;
 
         LinearLayout content = dialogContainer();
         content.addView(dialogPill(
@@ -1022,6 +1216,10 @@ public final class MainActivity extends ComponentActivity {
 
         AlertDialog dialog = createStyledDialog(content, 0x66F59E0B);
         shortcutPermissionDialog = dialog;
+        shortcutGuideRecordId = record.id();
+        shortcutGuideMode = unsupported ? "unsupported" : "permission";
+        shortcutGuideForce = forceRepin;
+        shortcutGuideReturnedFromSettings = false;
 
         LinearLayout actions = new LinearLayout(this);
         content.addView(actions, new LinearLayout.LayoutParams(-1, -2));
@@ -1041,7 +1239,7 @@ public final class MainActivity extends ComponentActivity {
             shortcutGuidePrimary = openSettings;
             shortcutGuideRetry = () -> {
                 ScanRecordStore.ScanRecord latest = recordStore.findById(record.id());
-                if (latest != null) pinRecordToHomeScreen(latest);
+                if (latest != null) pinRecordToHomeScreen(latest, forceRepin);
             };
             cancel.setOnClickListener(v -> dialog.dismiss());
             openSettings.setOnClickListener(v -> openShortcutPermissionSettings());
@@ -1050,9 +1248,14 @@ public final class MainActivity extends ComponentActivity {
         dialog.setOnDismissListener(ignored -> {
             if (shortcutPermissionDialog == dialog) {
                 shortcutPermissionDialog = null;
+                shortcutGuideRecordId = null;
+                shortcutGuideReturnedFromSettings = false;
                 shortcutGuideMessage = null;
                 shortcutGuidePrimary = null;
                 shortcutGuideRetry = null;
+                if (standalone && recordsSheet == null && !returningFromTarget && !hasBlockingModal()) {
+                    resumeScanning();
+                }
             }
         });
         dialog.show();
@@ -1929,6 +2132,8 @@ public final class MainActivity extends ComponentActivity {
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build();
                 analysis.setAnalyzer(executor, this::analyze);
                 camera = provider.bindToLifecycle(this, selector, pv, analysis);
+                boundPreview = pv;
+                boundAnalysis = analysis;
                 camera.getCameraControl().cancelFocusAndMetering();
                 cameraButton.setVisibility(View.GONE);
                 boolean flash = camera.getCameraInfo().hasFlashUnit();
@@ -2090,11 +2295,14 @@ public final class MainActivity extends ComponentActivity {
         int rotation = proxy.getImageInfo().getRotationDegrees();
         int uprightW = (rotation == 90 || rotation == 270) ? mediaImage.getHeight() : mediaImage.getWidth();
         int uprightH = (rotation == 90 || rotation == 270) ? mediaImage.getWidth() : mediaImage.getHeight();
+        ScanLayout layout = scanLayout;
+        RectF targetZone = layout == null ? null : BarcodeSelector.mapViewfinderToImage(
+            layout.box(), layout.width(), layout.height(), uprightW, uprightH);
         try {
             scanner.process(InputImage.fromMediaImage(mediaImage, rotation))
                 .addOnSuccessListener(codes -> {
                     if (!paused && foreground && !isDestroyed()) {
-                        String raw = BarcodeSelector.selectBest(codes, uprightW, uprightH);
+                        String raw = BarcodeSelector.selectBest(codes, uprightW, uprightH, targetZone);
                         if (gate.observe(raw, SystemClock.elapsedRealtime())) handleCode(raw);
                     }
                 })
@@ -2110,6 +2318,9 @@ public final class MainActivity extends ComponentActivity {
 
     private void scanPhoto(Uri uri, String readError) {
         int generation = ++photoGeneration;
+        deferredPhotoResult = null;
+        activePhotoUri = uri;
+        activePhotoReadError = readError;
         paused = true;
         recoveryCode = null;
         recovery.setVisibility(View.GONE);
@@ -2119,8 +2330,10 @@ public final class MainActivity extends ComponentActivity {
             PhotoQrDecoder.DecodeResult result = PhotoQrDecoder.decodeUri(
                 getApplicationContext(), uri, scanner,
                 () -> isDestroyed() || isFinishing() || generation != photoGeneration);
-            runOnUiThread(() -> {
+            Runnable deliver = () -> {
                 if (isDestroyed() || isFinishing() || generation != photoGeneration) return;
+                activePhotoUri = null;
+                activePhotoReadError = null;
                 if (result.status() == PhotoQrDecoder.Status.CANCELLED) {
                     resumeScanning();
                     setStatus("已取消图片识别", Tone.IDLE);
@@ -2139,6 +2352,12 @@ public final class MainActivity extends ComponentActivity {
                     resumeScanning();
                     setStatus("未识别到二维码，可裁剪放大二维码区域后再试", Tone.WARN);
                 }
+            };
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing() || generation != photoGeneration) return;
+                // Keep the URI restorable while paused. Only a resumed Activity may open a target.
+                if (foreground) deliver.run();
+                else deferredPhotoResult = deliver;
             });
         });
     }
@@ -2184,12 +2403,15 @@ public final class MainActivity extends ComponentActivity {
         }
         pendingQuickTagRecordId = null;
         ScanRecordStore.RecordOutcome outcome = recordStore.recordScanWithOutcome(raw);
+        if (outcome != null && !outcome.evicted().isEmpty()) {
+            DeviceShortcutManager.disableShortcutsAsync(this, outcome.evicted());
+        }
         refreshRecordsUi(true);
         if (fromLiveScan && outcome != null && outcome.newlyCreated() && !outcome.record().hasCustomName()) {
             pendingQuickTagRecordId = outcome.record().id();
         }
         triggerScanHaptic(fromLiveScan);
-        openDevice(code, raw);
+        openDevice(code, code.canonical);
     }
 
     private void triggerScanHaptic(boolean strongConfirm) {
@@ -2284,10 +2506,13 @@ public final class MainActivity extends ComponentActivity {
                 Toast.makeText(this, "这条二维码已经在设备记录里了", Toast.LENGTH_SHORT).show();
                 return;
             }
-            recordStore.recordScan(raw);
-            if (recordStore.findByRaw(raw) == null) {
+            ScanRecordStore.RecordOutcome saved = recordStore.recordScanWithOutcome(raw);
+            if (saved == null || recordStore.findByRaw(raw) == null) {
                 Toast.makeText(this, "记录已满，请先删除一条记录再收藏", Toast.LENGTH_SHORT).show();
                 return;
+            }
+            if (!saved.evicted().isEmpty()) {
+                DeviceShortcutManager.disableShortcutsAsync(this, saved.evicted());
             }
             refreshRecordsUi(true);
             bookmarkBtn.setLabel("已收藏到设备记录");
@@ -2317,6 +2542,7 @@ public final class MainActivity extends ComponentActivity {
 
     private void showMultiQrPicker(List<String> rawValues) {
         if (multiQrDialog != null) multiQrDialog.dismiss();
+        activeMultiQrValues = new ArrayList<>(rawValues);
         paused = true;
 
         LinearLayout content = dialogContainer();
@@ -2382,6 +2608,7 @@ public final class MainActivity extends ComponentActivity {
 
             item.setOnClickListener(v -> {
                 multiQrDialog = null;
+                activeMultiQrValues = null;
                 dialog.dismiss();
                 handleCode(raw);
             });
@@ -2402,6 +2629,7 @@ public final class MainActivity extends ComponentActivity {
         dialog.setOnDismissListener(ignored -> {
             if (multiQrDialog != dialog) return;
             multiQrDialog = null;
+            activeMultiQrValues = null;
             if (!returningFromTarget && !hasBlockingModal()) {
                 resumeScanning();
                 setStatus("对准二维码开始识别", Tone.IDLE);
@@ -2577,11 +2805,15 @@ public final class MainActivity extends ComponentActivity {
         super.onResume();
         foreground = true;
         finder.setRunning(preview.getPreviewStreamState().getValue() == PreviewView.StreamState.STREAMING);
-        if (pendingShortcutId != null) {
+        if (deferredPhotoResult != null) {
+            Runnable deliver = deferredPhotoResult;
+            deferredPhotoResult = null;
+            deliver.run();
+        } else if (pendingShortcutId != null) {
             ScanRecordStore.ScanRecord record = recordStore.findByShortcutId(pendingShortcutId);
             pendingShortcutId = null;
             if (record == null) {
-                DeviceShortcutManager.syncDynamicShortcuts(this, recordStore);
+                DeviceShortcutManager.syncDynamicShortcutsAsync(this, recordStore);
                 resumeScanning();
                 setStatus("该设备记录已删除，请重新扫码", Tone.WARN);
             } else {
@@ -2625,7 +2857,7 @@ public final class MainActivity extends ComponentActivity {
     @Override
     public void onPause() {
         foreground = false;
-        if (pendingPinShortcutId != null) pinLeftForeground = true;
+        if (dispatchingPinRecordId != null || pendingPinShortcutId != null) pinLeftForeground = true;
         super.onPause();
         focusGeneration++;
         focusHintBusy = false;
@@ -2649,6 +2881,20 @@ public final class MainActivity extends ComponentActivity {
         if (updateDialog != null && updateDialog.waitingForPermission) {
             state.putSerializable(KEY_INSTALL_PERMISSION_UPDATE, updateDialog.update);
         }
+        if (multiQrDialog != null && activeMultiQrValues != null && activeMultiQrValues.size() > 1) {
+            state.putStringArrayList(KEY_MULTI_QR_VALUES, new ArrayList<>(activeMultiQrValues));
+        } else if (activePhotoUri != null) {
+            state.putString(KEY_PENDING_PHOTO_URI, activePhotoUri.toString());
+            if (activePhotoReadError != null) {
+                state.putString(KEY_PENDING_PHOTO_ERROR, activePhotoReadError);
+            }
+        }
+        if (shortcutPermissionDialog != null && shortcutGuideRecordId != null) {
+            state.putString(KEY_SHORTCUT_GUIDE_RECORD_ID, shortcutGuideRecordId);
+            state.putString(KEY_SHORTCUT_GUIDE_MODE, shortcutGuideMode);
+            state.putBoolean(KEY_SHORTCUT_GUIDE_FORCE, shortcutGuideForce);
+            state.putBoolean(KEY_SHORTCUT_GUIDE_RETURNED, shortcutGuideReturnedFromSettings);
+        }
     }
 
     @Override
@@ -2666,7 +2912,11 @@ public final class MainActivity extends ComponentActivity {
         photoExecutor.shutdownNow();
         ujingExecutor.shutdownNow();
         updateExecutor.shutdownNow();
-        if (provider != null) provider.unbindAll();
+        if (provider != null && boundPreview != null && boundAnalysis != null) {
+            provider.unbind(boundPreview, boundAnalysis);
+        }
+        boundPreview = null;
+        boundAnalysis = null;
         scanner.close();
         executor.shutdown();
         super.onDestroy();
@@ -3185,8 +3435,9 @@ public final class MainActivity extends ComponentActivity {
         cancel.setOnClickListener(v -> dialog.dismiss());
         save.setOnClickListener(v -> {
             ScanRecordStore.ScanRecord updated = recordStore.rename(record.id(), input.getText().toString());
-            if (updated != null) DeviceShortcutManager.updateShortcut(this, updated);
+            if (updated != null) DeviceShortcutManager.updateShortcutAsync(this, updated);
             refreshRecordsUi(true);
+            refreshUjingBusyBarIfVisible();
             if (onChanged != null) onChanged.run();
             dialog.dismiss();
         });
@@ -3275,8 +3526,9 @@ public final class MainActivity extends ComponentActivity {
         cancel.setOnClickListener(v -> dialog.dismiss());
         confirm.setOnClickListener(v -> {
             ScanRecordStore.ScanRecord removed = recordStore.deleteAndReturn(record.id());
-            if (removed != null) DeviceShortcutManager.disableShortcuts(this, List.of(removed));
+            if (removed != null) DeviceShortcutManager.disableShortcutsAsync(this, List.of(removed));
             refreshRecordsUi(true);
+            refreshUjingBusyBarIfVisible();
             if (onDeleted != null) onDeleted.run();
             setStatus("已删除记录", Tone.IDLE);
             dialog.dismiss();
@@ -3310,8 +3562,9 @@ public final class MainActivity extends ComponentActivity {
             content.addView(clearOther, coLp);
             clearOther.setOnClickListener(v -> {
                 List<ScanRecordStore.ScanRecord> removed = recordStore.deleteNonCampus();
-                DeviceShortcutManager.disableShortcuts(this, removed);
+                DeviceShortcutManager.disableShortcutsAsync(this, removed);
                 refreshRecordsUi(true);
+                refreshUjingBusyBarIfVisible();
                 if (onCleared != null) onCleared.run();
                 setStatus("已清除 " + removed.size() + " 条非校园记录", Tone.IDLE);
                 dialog.dismiss();
@@ -3329,8 +3582,9 @@ public final class MainActivity extends ComponentActivity {
         cancel.setOnClickListener(v -> dialog.dismiss());
         confirm.setOnClickListener(v -> {
             List<ScanRecordStore.ScanRecord> removed = recordStore.clearAllAndReturn();
-            DeviceShortcutManager.disableShortcuts(this, removed);
+            DeviceShortcutManager.disableShortcutsAsync(this, removed);
             refreshRecordsUi(true);
+            refreshUjingBusyBarIfVisible();
             if (onCleared != null) onCleared.run();
             setStatus("已清空全部设备记录", Tone.IDLE);
             dialog.dismiss();

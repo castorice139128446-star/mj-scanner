@@ -70,6 +70,8 @@ public class ScanRecordStoreTest {
         ScanRecord shoe = buildDraft(legacy, 2);
         assertEquals(Category.UJING, shoe.category());
         assertEquals("UJING:" + legacy, shoe.id());
+        assertEquals(legacy, shoe.rawCode());
+        assertEquals(legacy, buildDraft(legacy + "&session=private", 3).rawCode());
         assertEquals("U净设备 · 尾号 7106", shoe.defaultName());
         assertEquals("uuid 000000…7106", shoe.codeSummary());
     }
@@ -108,7 +110,18 @@ public class ScanRecordStoreTest {
         assertEquals(1, store.count());
     }
 
-    @Test public void rescanRefreshesRawCodeAndTimeWhileKeepingNameAndUsageAcrossReload() {
+    @Test public void campusParametersAreRemovedBeforeWritingJson() throws Exception {
+        String raw = SN + "&token=secret&session=private";
+        ScanRecord saved = store.recordScan(raw);
+        assertEquals(SN, saved.rawCode());
+        String json = preferences.getString("records_v1", "");
+        assertFalse(json.contains("token=secret"));
+        assertFalse(json.contains("session=private"));
+        assertEquals(SN, new JSONArray(json).getJSONObject(0).getString("rawCode"));
+        assertEquals(saved, new ScanRecordStore(context).findByRaw(raw));
+    }
+
+    @Test public void rescanRefreshesTimeAndKeepsCanonicalCodeNameAndUsageAcrossReload() {
         ScanRecord first = store.recordScan(SN, 100);
         assertEquals(1, first.useCount());
         store.rename(first.id(), "东区三号");
@@ -120,7 +133,7 @@ public class ScanRecordStoreTest {
         assertEquals("东区三号", repeated.displayName());
         assertEquals(2, repeated.useCount());
         assertEquals(1_700_000_000_000L, repeated.lastUsedAt());
-        assertEquals(latest, repeated.rawCode());
+        assertEquals(SN, repeated.rawCode());
         assertEquals(XIAOLIAN, before.get(0).rawCode());
         ScanRecordStore reloaded = new ScanRecordStore(context);
         assertEquals(2, reloaded.count());
@@ -175,13 +188,27 @@ public class ScanRecordStoreTest {
         assertEquals("code50", records.get(0).rawCode());
     }
 
+    @Test public void fiftyFirstScanReportsEvictedRecordWithItsShortcutId() {
+        ScanRecord oldest = store.ensureShortcutId(store.recordScan(SN, 0).id());
+        for (int i = 1; i < ScanRecordStore.MAX_RECORDS; i++) {
+            assertTrue(store.recordScanWithOutcome("code" + i, i).evicted().isEmpty());
+        }
+        ScanRecordStore.RecordOutcome outcome = store.recordScanWithOutcome(XIAOLIAN, 51);
+        assertEquals(List.of(oldest), outcome.evicted());
+        assertThrows(UnsupportedOperationException.class, () -> outcome.evicted().clear());
+        assertNull(store.findByShortcutId(oldest.shortcutId()));
+        assertEquals(50, store.count());
+        assertTrue(store.recordScanWithOutcome(XIAOLIAN, 52).evicted().isEmpty());
+    }
+
     @Test public void fullNamedHistoryEvictsOnlyTheNewUnnamedScan() {
         for (int i = 0; i < 50; i++) {
             ScanRecord record = store.recordScan("code" + i, i);
             store.rename(record.id(), "设备" + i);
         }
         List<ScanRecord> before = store.listAll();
-        assertNotNull(store.recordScan("extra", 100));
+        ScanRecordStore.RecordOutcome outcome = store.recordScanWithOutcome("extra", 100);
+        assertEquals(List.of(outcome.record()), outcome.evicted());
         assertEquals(before, new ScanRecordStore(context).listAll());
     }
 

@@ -25,8 +25,10 @@ import com.google.zxing.FormatException;
 import com.google.zxing.LuminanceSource;
 import com.google.zxing.NotFoundException;
 import com.google.zxing.RGBLuminanceSource;
+import com.google.zxing.Result;
 import com.google.zxing.common.GlobalHistogramBinarizer;
 import com.google.zxing.common.HybridBinarizer;
+import com.google.zxing.multi.qrcode.QRCodeMultiReader;
 import com.google.zxing.qrcode.QRCodeReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -158,8 +160,7 @@ final class PhotoQrDecoder {
             }
         }
 
-        MultiBitmapScanner zxing = bitmap ->
-                Collections.singletonList(decodeWithZxing(bitmap, cancelled));
+        MultiBitmapScanner zxing = bitmap -> decodeAllWithZxing(bitmap, cancelled);
         values = scanPadded(zxing, null, STANDARD_EDGE);
         if (!values.isEmpty()) return values;
         // ZXing already tries both polarities on each bitmap.
@@ -358,33 +359,51 @@ final class PhotoQrDecoder {
     }
 
     static String decodeWithZxing(Bitmap bitmap) {
-        return decodeWithZxing(bitmap, null);
+        List<String> values = decodeAllWithZxing(bitmap, null);
+        return values.isEmpty() ? null : values.get(0);
     }
 
-    private static String decodeWithZxing(Bitmap bitmap, BooleanSupplier cancelled) {
+    static List<String> decodeAllWithZxing(Bitmap bitmap, BooleanSupplier cancelled) {
+        if (isCancelled(cancelled)) return List.of();
         int width = bitmap.getWidth();
         int height = bitmap.getHeight();
         int[] pixels = new int[width * height];
         bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
         LuminanceSource luma = new RGBLuminanceSource(width, height, pixels);
-        QRCodeReader reader = new QRCodeReader();
-        // QRCodeReader alone does not implement ALSO_INVERTED, so explicitly retry both polarities.
+        // Reuse the binarized images if multi detection misses every code.
+        List<BinaryBitmap> images = new ArrayList<>(4);
         for (LuminanceSource input : new LuminanceSource[]{luma, luma.invert()}) {
-            for (int attempt = 0; attempt < 2; attempt++) {
-                if (isCancelled(cancelled)) return null;
-                BinaryBitmap image = new BinaryBitmap(attempt == 0
-                        ? new HybridBinarizer(input) : new GlobalHistogramBinarizer(input));
-                try {
-                    String text = reader.decode(image, HINTS).getText();
-                    if (text != null && !text.isEmpty()) return text;
-                } catch (NotFoundException | ChecksumException | FormatException ignored) {
-                    // Try the next binarizer or polarity.
-                } finally {
-                    reader.reset();
-                }
+            images.add(new BinaryBitmap(new HybridBinarizer(input)));
+            images.add(new BinaryBitmap(new GlobalHistogramBinarizer(input)));
+        }
+        QRCodeMultiReader multi = new QRCodeMultiReader();
+        List<String> hits = new ArrayList<>();
+        for (BinaryBitmap image : images) {
+            if (isCancelled(cancelled)) return List.of();
+            try {
+                for (Result result : multi.decodeMultiple(image, HINTS)) hits.add(result.getText());
+            } catch (NotFoundException ignored) {
+                // Other thresholds or the opposite polarity may reveal additional codes.
+            } finally {
+                multi.reset();
             }
         }
-        return null;
+        List<String> values = distinctValues(hits);
+        if (!values.isEmpty()) return values;
+
+        QRCodeReader reader = new QRCodeReader();
+        for (BinaryBitmap image : images) {
+            if (isCancelled(cancelled)) return List.of();
+            try {
+                String text = reader.decode(image, HINTS).getText();
+                if (text != null && !text.trim().isEmpty()) return List.of(text.trim());
+            } catch (NotFoundException | ChecksumException | FormatException ignored) {
+                // Try the next binarizer or polarity.
+            } finally {
+                reader.reset();
+            }
+        }
+        return List.of();
     }
 
     private static Bitmap loadBitmap(ContentResolver resolver, Uri uri) throws IOException {

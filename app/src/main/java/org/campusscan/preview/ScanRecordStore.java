@@ -41,7 +41,15 @@ final class ScanRecordStore {
 
     enum PinStatus { PINNED, UNPINNED, LIMIT_REACHED, NOT_FOUND }
     record PinResult(PinStatus status, ScanRecord record) {}
-    record RecordOutcome(ScanRecord record, boolean newlyCreated) {}
+    record RecordOutcome(ScanRecord record, boolean newlyCreated, List<ScanRecord> evicted) {
+        RecordOutcome {
+            evicted = List.copyOf(evicted);
+        }
+
+        RecordOutcome(ScanRecord record, boolean newlyCreated) {
+            this(record, newlyCreated, List.of());
+        }
+    }
 
     enum Category { PANGGUAI, XIAOLIAN, UJING, OTHER }
 
@@ -95,7 +103,8 @@ final class ScanRecordStore {
             case UJING -> "U净设备 · 尾号 " + tail4(code.id);
         };
         String summary = category == Category.XIAOLIAN ? code.id : code.key + " " + compactId(code.id);
-        return new ScanRecord(category + ":" + code.canonical, category, "", name, trimmed, summary, nowMillis, 1, false, 0L, "");
+        return new ScanRecord(category + ":" + code.canonical, category, "", name,
+                code.canonical, summary, nowMillis, 1, false, 0L, "");
     }
 
     private static ScanRecord otherDraft(String raw, long nowMillis) {
@@ -191,9 +200,9 @@ final class ScanRecordStore {
                     existing.pinned(), existing.pinnedAt(), existing.shortcutId());
         }
         updated.add(0, draft);
-        sortAndLimit(updated);
+        List<ScanRecord> evicted = sortAndLimit(updated);
         save(updated);
-        return new RecordOutcome(draft, existing == null);
+        return new RecordOutcome(draft, existing == null, evicted);
     }
 
     synchronized ScanRecord findById(String id) {
@@ -310,7 +319,7 @@ final class ScanRecordStore {
         return previous;
     }
 
-    private static void sortAndLimit(List<ScanRecord> items) {
+    private static List<ScanRecord> sortAndLimit(List<ScanRecord> items) {
         items.sort(DISPLAY_ORDER);
         // Repair excess pins from imported data before applying the eviction policy.
         if (items.size() > MAX_PINNED && items.get(MAX_PINNED).pinned()) {
@@ -319,12 +328,15 @@ final class ScanRecordStore {
             }
             items.subList(MAX_PINNED, items.size()).sort(RECENT_FIRST);
         }
+        if (items.size() <= MAX_RECORDS) return List.of();
+        List<ScanRecord> evicted = new ArrayList<>();
         for (int i = items.size() - 1; i >= 0 && items.size() > MAX_RECORDS; i--) {
             ScanRecord record = items.get(i);
-            if (!record.pinned() && !record.hasCustomName()) items.remove(i);
+            if (!record.pinned() && !record.hasCustomName()) evicted.add(items.remove(i));
         }
         // At most MAX_PINNED records occupy the front, so the tail is always unpinned.
-        if (items.size() > MAX_RECORDS) items.subList(MAX_RECORDS, items.size()).clear();
+        while (items.size() > MAX_RECORDS) evicted.add(items.remove(items.size() - 1));
+        return evicted;
     }
 
     private static List<ScanRecord> decode(String json) {

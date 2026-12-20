@@ -8,10 +8,14 @@ import android.content.Intent;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
 import android.net.Uri;
+import android.os.Looper;
 import android.os.Process;
 import android.provider.Settings;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import org.campusscan.preview.ScanRecordStore.ScanRecord;
 import org.junit.Before;
 import org.junit.Test;
@@ -102,6 +106,85 @@ public class DeviceShortcutManagerTest {
         for (ShortcutInfo info : launcher.getDynamicShortcuts()) {
             assertNotNull(store.findByShortcutId(info.getId()));
             assertFalse(info.getShortLabel().toString().contains("private-token"));
+        }
+    }
+
+    private static void awaitShortcuts() throws Exception {
+        SHORTCUT_EXECUTOR.submit(() -> {}).get(10, TimeUnit.SECONDS);
+    }
+
+    @Test public void syncBurstQueuesOnePassAndLaterChangesCanSyncAgain() throws Exception {
+        store.recordScan(SN);
+        CompletableFuture<Void> gate = new CompletableFuture<>();
+        SHORTCUT_EXECUTOR.execute(gate::join);
+        try {
+            syncDynamicShortcutsAsync(context, store);
+            // A redundant sync after this marker would publish the second device early.
+            SHORTCUT_EXECUTOR.execute(() -> store.recordScan(WASHER));
+            for (int i = 0; i < 20; i++) syncDynamicShortcutsAsync(context, store);
+            assertTrue(store.findByRaw(SN).shortcutId().isEmpty());
+        } finally {
+            gate.complete(null);
+        }
+        awaitShortcuts();
+        assertEquals(1, launcher.getDynamicShortcuts().size());
+        assertEquals(store.findByRaw(SN).shortcutId(), launcher.getDynamicShortcuts().get(0).getId());
+        assertTrue(store.findByRaw(WASHER).shortcutId().isEmpty());
+        syncDynamicShortcutsAsync(context, store);
+        awaitShortcuts();
+        assertEquals(2, launcher.getDynamicShortcuts().size());
+    }
+
+    @Test public void asyncRenameAndDisableUseSnapshotOfRemovedRecords() throws Exception {
+        ScanRecord saved = store.recordScan(SN);
+        syncDynamicShortcutsAsync(context, store);
+        awaitShortcuts();
+        updateShortcutAsync(context, store.rename(saved.id(), "东区"));
+        awaitShortcuts();
+        assertEquals("东区", launcher.getDynamicShortcuts().get(0).getShortLabel().toString());
+        List<ScanRecord> removed = new ArrayList<>(store.clearAllAndReturn());
+        CompletableFuture<Void> gate = new CompletableFuture<>();
+        SHORTCUT_EXECUTOR.execute(gate::join);
+        try {
+            disableShortcutsAsync(context, removed);
+            removed.clear();
+            assertEquals(1, launcher.getDynamicShortcuts().size());
+        } finally {
+            gate.complete(null);
+        }
+        awaitShortcuts();
+        assertTrue(launcher.getDynamicShortcuts().isEmpty());
+    }
+
+    @Test public void forceRepinSendsAnotherLauncherRequestForExistingPin() {
+        shadowOf(launcher).setIsRequestPinShortcutSupported(true);
+        ScanRecord original = store.recordScan(SN);
+        assertEquals(PinRequestStatus.REQUESTED, requestPinShortcut(context, store, original));
+        assertEquals(PinRequestStatus.ALREADY_PINNED, requestPinShortcut(context, store, original, true, false));
+        assertEquals(1, pinCallbacks().size());
+        assertEquals(PinRequestStatus.REQUESTED, requestPinShortcut(context, store, original, true, true));
+        assertEquals(2, pinCallbacks().size());
+        assertEquals(store.findByRaw(SN).shortcutId(), pinCallbacks().get(1).getStringExtra(EXTRA_SHORTCUT_ID));
+    }
+
+    @Test public void asyncPinPostsUpdatedRecordAndForcedRetryToMainThread() throws Exception {
+        shadowOf(launcher).setIsRequestPinShortcutSupported(true);
+        ScanRecord original = store.recordScan(SN);
+        List<PinDispatchResult> results = new ArrayList<>();
+        for (boolean force : List.of(false, true)) {
+            requestPinShortcutAsync(context, store, original, false, force, result -> {
+                assertSame(Looper.getMainLooper().getThread(), Thread.currentThread());
+                results.add(result);
+            });
+            awaitShortcuts();
+            assertTrue(results.isEmpty());
+            shadowOf(Looper.getMainLooper()).idle();
+            ScanRecord updated = store.findByRaw(SN);
+            assertFalse(updated.shortcutId().isEmpty());
+            assertEquals(List.of(new PinDispatchResult(PinRequestStatus.REQUESTED, updated)), results);
+            assertTrue(isAlreadyPinned(context, updated));
+            assertTrue(pinCallbacks().isEmpty());
+            results.clear();
         }
     }
 

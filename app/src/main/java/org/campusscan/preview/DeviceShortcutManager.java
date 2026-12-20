@@ -14,6 +14,8 @@ import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.Process;
 import android.provider.Settings;
 import androidx.core.content.pm.ShortcutInfoCompat;
@@ -21,6 +23,10 @@ import androidx.core.content.pm.ShortcutManagerCompat;
 import androidx.core.graphics.drawable.IconCompat;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import org.campusscan.preview.ScanRecordStore.Category;
 import org.campusscan.preview.ScanRecordStore.ScanRecord;
 
@@ -31,8 +37,15 @@ final class DeviceShortcutManager {
     static final int MAX_DYNAMIC_SHORTCUTS = 3;
     private static final int MIUI_OP_INSTALL_SHORTCUT = 10017;
     private static final String MIUI_PERMISSION_EDITOR = "miui.intent.action.APP_PERM_EDITOR";
+    static final ExecutorService SHORTCUT_EXECUTOR = Executors.newSingleThreadExecutor(task -> {
+        Thread worker = new Thread(task, "device-shortcuts");
+        worker.setDaemon(true);
+        return worker;
+    });
+    private static final AtomicBoolean syncQueued = new AtomicBoolean();
 
     enum PinRequestStatus { REQUESTED, ALREADY_PINNED, PERMISSION_DENIED, UNSUPPORTED, FAILED }
+    record PinDispatchResult(PinRequestStatus status, ScanRecord record) {}
     enum ShortcutPermissionState { ALLOWED, DENIED, UNKNOWN }
 
     private DeviceShortcutManager() {}
@@ -57,6 +70,39 @@ final class DeviceShortcutManager {
                 .setAction(ACTION_LAUNCH_RECORD)
                 .putExtra(EXTRA_SHORTCUT_ID, shortcutId)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+    }
+
+    static void syncDynamicShortcutsAsync(Context context, ScanRecordStore store) {
+        Context appContext = context.getApplicationContext();
+        if (!syncQueued.compareAndSet(false, true)) return;
+        SHORTCUT_EXECUTOR.execute(() -> {
+            // Changes made while this sync is running can queue one more pass.
+            syncQueued.set(false);
+            syncDynamicShortcuts(appContext, store);
+        });
+    }
+
+    static void updateShortcutAsync(Context context, ScanRecord record) {
+        Context appContext = context.getApplicationContext();
+        SHORTCUT_EXECUTOR.execute(() -> updateShortcut(appContext, record));
+    }
+
+    static void disableShortcutsAsync(Context context, List<ScanRecord> removed) {
+        if (removed == null || removed.isEmpty()) return;
+        Context appContext = context.getApplicationContext();
+        List<ScanRecord> copy = new ArrayList<>(removed);
+        SHORTCUT_EXECUTOR.execute(() -> disableShortcuts(appContext, copy));
+    }
+
+    static void requestPinShortcutAsync(Context context, ScanRecordStore store, ScanRecord record,
+                                        boolean withCallback, boolean forceRepin,
+                                        Consumer<PinDispatchResult> onResult) {
+        Context appContext = context.getApplicationContext();
+        SHORTCUT_EXECUTOR.execute(() -> {
+            PinDispatchResult result = requestPinShortcutWithResult(
+                    appContext, store, record, withCallback, forceRepin);
+            new Handler(Looper.getMainLooper()).post(() -> onResult.accept(result));
+        });
     }
 
     static void syncDynamicShortcuts(Context context, ScanRecordStore store) {
@@ -163,24 +209,36 @@ final class DeviceShortcutManager {
 
     static PinRequestStatus requestPinShortcut(Context context, ScanRecordStore store, ScanRecord record,
                                                boolean withCallback) {
-        if (record == null) return PinRequestStatus.FAILED;
-        if (!isPinSupported(context)) return PinRequestStatus.UNSUPPORTED;
+        return requestPinShortcut(context, store, record, withCallback, false);
+    }
+
+    static PinRequestStatus requestPinShortcut(Context context, ScanRecordStore store, ScanRecord record,
+                                               boolean withCallback, boolean forceRepin) {
+        return requestPinShortcutWithResult(context, store, record, withCallback, forceRepin).status();
+    }
+
+    private static PinDispatchResult requestPinShortcutWithResult(Context context, ScanRecordStore store,
+                                                                 ScanRecord record, boolean withCallback,
+                                                                 boolean forceRepin) {
+        if (record == null) return new PinDispatchResult(PinRequestStatus.FAILED, null);
+        if (!isPinSupported(context)) return new PinDispatchResult(PinRequestStatus.UNSUPPORTED, record);
+        ScanRecord updated = record;
         try {
-            ScanRecord updated = store.ensureShortcutId(record.id());
-            if (updated == null) return PinRequestStatus.FAILED;
-            if (isAlreadyPinned(context, updated)) {
+            updated = store.ensureShortcutId(record.id());
+            if (updated == null) return new PinDispatchResult(PinRequestStatus.FAILED, null);
+            if (!forceRepin && isAlreadyPinned(context, updated)) {
                 updateShortcut(context, updated);
-                return PinRequestStatus.ALREADY_PINNED;
+                return new PinDispatchResult(PinRequestStatus.ALREADY_PINNED, updated);
             }
             if (checkShortcutPermission(context) == ShortcutPermissionState.DENIED) {
-                return PinRequestStatus.PERMISSION_DENIED;
+                return new PinDispatchResult(PinRequestStatus.PERMISSION_DENIED, updated);
             }
             IntentSender callback = withCallback
                     ? buildPinCallback(context, updated.shortcutId()).getIntentSender() : null;
-            return ShortcutManagerCompat.requestPinShortcut(context, buildInfo(context, updated), callback)
-                    ? PinRequestStatus.REQUESTED : PinRequestStatus.FAILED;
+            boolean accepted = ShortcutManagerCompat.requestPinShortcut(context, buildInfo(context, updated), callback);
+            return new PinDispatchResult(accepted ? PinRequestStatus.REQUESTED : PinRequestStatus.FAILED, updated);
         } catch (RuntimeException ignored) {
-            return PinRequestStatus.FAILED;
+            return new PinDispatchResult(PinRequestStatus.FAILED, updated);
         }
     }
 
