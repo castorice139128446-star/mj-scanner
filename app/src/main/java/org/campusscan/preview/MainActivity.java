@@ -5,10 +5,12 @@ import android.animation.ValueAnimator;
 import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -42,6 +44,7 @@ import androidx.camera.core.*;
 import androidx.camera.core.Camera;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
+import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.content.IntentCompat;
 import androidx.core.os.BundleCompat;
@@ -135,7 +138,7 @@ public final class MainActivity extends ComponentActivity {
     private ScanRecordStore recordStore;
     private SharedPreferences updatePrefs;
     private AlertDialog ujingDialog, otherQrDialog, multiQrDialog, renameDialog, deleteRecordDialog,
-        clearRecordsDialog, qrShareDialog, feedbackDialog;
+        clearRecordsDialog, qrShareDialog, shortcutPermissionDialog, feedbackDialog;
     private RecordsSheet recordsSheet;
     private UpdateDownloadDialog updateDialog;
     private UjingLoginForm ujingForm;
@@ -149,13 +152,46 @@ public final class MainActivity extends ComponentActivity {
     private volatile int photoGeneration;
     private String pendingQuickTagRecordId;
     private String pendingShortcutId;
+    private int pinRequestGeneration;
+    private String pendingPinShortcutId;
+    private boolean pinLeftForeground;
+    private TextView shortcutGuideMessage;
+    private Button shortcutGuidePrimary;
+    private Runnable shortcutGuideRetry;
+    private boolean pinReceiverRegistered;
     private int statusRevision;
     private boolean ignoreTapForScale;
     private boolean focusHintBusy;
     private int focusGeneration;
     private int bottomSystemInset;
-    private int currentVersionCode = 22;
-    private String currentVersionName = "1.3.0";
+    private int currentVersionCode = 23;
+    private String currentVersionName = "1.3.1";
+
+    private final BroadcastReceiver pinSuccessReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (isDestroyed() || isFinishing() || intent == null) return;
+            String id = intent.getStringExtra(DeviceShortcutManager.EXTRA_SHORTCUT_ID);
+            if (id == null || !id.equals(pendingPinShortcutId)) return;
+            finishShortcutPin(id);
+        }
+    };
+
+    private final ActivityResultLauncher<Intent> shortcutPermissionLauncher = registerForActivityResult(
+        new ActivityResultContracts.StartActivityForResult(), ignored -> {
+            AlertDialog guide = shortcutPermissionDialog;
+            if (guide != null && guide.isShowing() && shortcutGuideMessage != null && shortcutGuidePrimary != null) {
+                shortcutGuideMessage.setText("已从系统设置返回。如已将「桌面快捷方式」设为允许，点下方「重试添加到桌面」即可创建图标。");
+                shortcutGuideMessage.setTextColor(0xFF6EE7B7);
+                shortcutGuidePrimary.setText("重试添加到桌面");
+                shortcutGuidePrimary.setOnClickListener(v -> {
+                    if (guide != shortcutPermissionDialog || !guide.isShowing()) return;
+                    Runnable retry = shortcutGuideRetry;
+                    guide.dismiss();
+                    if (retry != null) retry.run();
+                });
+            }
+        });
 
     private final ActivityResultLauncher<Intent> installPermissionLauncher = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), ignored -> {
@@ -213,6 +249,9 @@ public final class MainActivity extends ComponentActivity {
         getWindow().setNavigationBarContrastEnforced(false);
 
         buildUi();
+        ContextCompat.registerReceiver(this, pinSuccessReceiver,
+            new IntentFilter(DeviceShortcutManager.ACTION_PIN_SUCCESS), ContextCompat.RECEIVER_NOT_EXPORTED);
+        pinReceiverRegistered = true;
         if (state != null) {
             UpdateChecker.Result awaitingPermission = BundleCompat.getSerializable(
                 state, KEY_INSTALL_PERMISSION_UPDATE, UpdateChecker.Result.class);
@@ -292,6 +331,7 @@ public final class MainActivity extends ComponentActivity {
 
     private void dismissBlockingDialogs() {
         // Dismiss callbacks are posted. They must not resume live scanning over the next request.
+        invalidatePinRequest();
         if (recordsSheet != null) recordsSheet.dismiss();
         recordsSheet = null;
         if (otherQrDialog != null) otherQrDialog.dismiss();
@@ -308,6 +348,11 @@ public final class MainActivity extends ComponentActivity {
         if (clearRecordsDialog != null) clearRecordsDialog.dismiss();
         if (qrShareDialog != null) qrShareDialog.dismiss();
         qrShareDialog = null;
+        if (shortcutPermissionDialog != null) shortcutPermissionDialog.dismiss();
+        shortcutPermissionDialog = null;
+        shortcutGuideMessage = null;
+        shortcutGuidePrimary = null;
+        shortcutGuideRetry = null;
         if (feedbackDialog != null) feedbackDialog.dismiss();
         feedbackDialog = null;
     }
@@ -877,18 +922,152 @@ public final class MainActivity extends ComponentActivity {
         if (onChanged != null) onChanged.run();
     }
 
+    private void invalidatePinRequest() {
+        ++pinRequestGeneration;
+        pendingPinShortcutId = null;
+        pinLeftForeground = false;
+    }
+
+    private void finishShortcutPin(String id) {
+        invalidatePinRequest();
+        ScanRecordStore.ScanRecord current = recordStore.findByShortcutId(id);
+        if (current == null) return;
+        if (shortcutPermissionDialog != null) shortcutPermissionDialog.dismiss();
+        String message = "已将「" + current.displayName() + "」添加到桌面";
+        setStatus(message, Tone.OK);
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
     private void pinRecordToHomeScreen(ScanRecordStore.ScanRecord record) {
-        if (record == null) return;
-        DeviceShortcutManager.PinRequestStatus status =
-            DeviceShortcutManager.requestPinShortcut(this, recordStore, record);
-        switch (status) {
-            case REQUESTED -> Toast.makeText(this,
-                "已请求添加到桌面；如未出现，请在系统设置中允许创建桌面快捷方式", Toast.LENGTH_LONG).show();
-            case UNSUPPORTED -> Toast.makeText(this,
-                "当前桌面不支持添加图标，可长按应用图标直达常用设备", Toast.LENGTH_LONG).show();
-            case FAILED -> Toast.makeText(this,
-                "未能创建桌面快捷方式，请重试", Toast.LENGTH_SHORT).show();
+        if (record == null || isDestroyed() || isFinishing()) return;
+        invalidatePinRequest();
+
+        DeviceShortcutManager.PinRequestStatus result =
+            DeviceShortcutManager.requestPinShortcut(this, recordStore, record, true);
+        ScanRecordStore.ScanRecord updated = recordStore.findById(record.id());
+        if (updated == null) return;
+
+        switch (result) {
+            case ALREADY_PINNED -> {
+                setStatus("「" + updated.displayName() + "」已在桌面上", Tone.OK);
+                Toast.makeText(this, "「" + updated.displayName() + "」已在桌面快捷方式中", Toast.LENGTH_SHORT).show();
+            }
+            case PERMISSION_DENIED, FAILED -> showShortcutPermissionDialog(updated, false);
+            case UNSUPPORTED -> showShortcutPermissionDialog(updated, true);
+            case REQUESTED -> {
+                pendingPinShortcutId = updated.shortcutId();
+                final int generation = pinRequestGeneration;
+                // 小米澎湃OS / ColorOS / OriginOS 未开「桌面快捷方式」权限时会静默吞掉请求而不弹窗；
+                // 延迟核查是否弹出过系统框、收到回调或已静默写入，避免用户误以为按钮无反应。
+                if (rootView != null) {
+                    rootView.postDelayed(() -> verifyShortcutPinOutcome(generation), 850);
+                }
+            }
         }
+    }
+
+    private void verifyShortcutPinOutcome(int generation) {
+        if (isDestroyed() || isFinishing() || generation != pinRequestGeneration) return;
+        ScanRecordStore.ScanRecord record = recordStore.findByShortcutId(pendingPinShortcutId);
+        if (record == null || recordsSheet == null || !recordsSheet.dialog.isShowing()) {
+            invalidatePinRequest();
+            return;
+        }
+        if (DeviceShortcutManager.isAlreadyPinned(this, record)) {
+            finishShortcutPin(record.shortcutId());
+            return;
+        }
+        // 如果已弹出系统确认页（Activity 进入过后台）则交由系统确认页处理，不误弹权限引导。
+        if (pinLeftForeground || !foreground) return;
+        Window sheetWindow = recordsSheet.dialog.getWindow();
+        if (sheetWindow == null || !sheetWindow.getDecorView().hasWindowFocus()) return;
+        // Keep the ID so a delayed launcher success can still dismiss the guide.
+        showShortcutPermissionDialog(record, false);
+    }
+
+    private void showShortcutPermissionDialog(ScanRecordStore.ScanRecord record, boolean unsupported) {
+        if (isDestroyed() || isFinishing()) return;
+        if (shortcutPermissionDialog != null) shortcutPermissionDialog.dismiss();
+
+        LinearLayout content = dialogContainer();
+        content.addView(dialogPill(
+            unsupported ? "桌面限制" : "需要桌面权限",
+            0x2AF59E0B, AMBER_BRIGHT, 0x66F59E0B));
+
+        TextView title = text(
+            unsupported ? "当前桌面不支持添加图标" : "未弹出桌面添加确认框", 20, FG);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(10), 0, dp(4));
+        content.addView(title);
+
+        String body = unsupported
+            ? "当前手机桌面未开放创建独立快捷方式接口。\n\n你可以把「" + record.displayName()
+                + "」点亮右侧「★ 置顶」，就能在扫码首页一键直达，或长按桌面「mj扫码器」图标直接进入。"
+            : "部分小米澎湃OS / MIUI、OPPO、vivo 手机可能会拦截创建桌面图标的请求。\n\n请点下方「去开启权限」，在权限列表中查找「桌面快捷方式」。如有此选项，请设为允许，然后返回重试添加「"
+                + record.displayName() + "」。";
+        TextView msgView = text(body, 13.5f, FG_2);
+        msgView.setLineSpacing(dp(3), 1f);
+        msgView.setPadding(0, dp(6), 0, dp(10));
+        content.addView(msgView);
+
+        if (!unsupported) {
+            TextView tipBox = text("小贴士：不开权限也能把设备点亮「★ 置顶」，直接展示在首页并同步到长按 App 图标菜单。", 12, MUTED);
+            tipBox.setLineSpacing(dp(2), 1f);
+            tipBox.setPadding(dp(12), dp(10), dp(12), dp(10));
+            tipBox.setBackground(shape(SURFACE_WELL, 14, LINE));
+            LinearLayout.LayoutParams tipLp = new LinearLayout.LayoutParams(-1, -2);
+            tipLp.bottomMargin = dp(14);
+            content.addView(tipBox, tipLp);
+        }
+
+        AlertDialog dialog = createStyledDialog(content, 0x66F59E0B);
+        shortcutPermissionDialog = dialog;
+
+        LinearLayout actions = new LinearLayout(this);
+        content.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+        if (unsupported) {
+            Button ok = primaryButton("知道了");
+            addAction(actions, ok, 48);
+            ok.setOnClickListener(v -> dialog.dismiss());
+            shortcutGuideMessage = null;
+            shortcutGuidePrimary = null;
+            shortcutGuideRetry = null;
+        } else {
+            Button cancel = secondaryButton("暂不开启");
+            Button openSettings = primaryButton("去开启权限");
+            addAction(actions, cancel, 48);
+            addAction(actions, openSettings, 48);
+            shortcutGuideMessage = msgView;
+            shortcutGuidePrimary = openSettings;
+            shortcutGuideRetry = () -> {
+                ScanRecordStore.ScanRecord latest = recordStore.findById(record.id());
+                if (latest != null) pinRecordToHomeScreen(latest);
+            };
+            cancel.setOnClickListener(v -> dialog.dismiss());
+            openSettings.setOnClickListener(v -> openShortcutPermissionSettings());
+        }
+
+        dialog.setOnDismissListener(ignored -> {
+            if (shortcutPermissionDialog == dialog) {
+                shortcutPermissionDialog = null;
+                shortcutGuideMessage = null;
+                shortcutGuidePrimary = null;
+                shortcutGuideRetry = null;
+            }
+        });
+        dialog.show();
+    }
+
+    private void openShortcutPermissionSettings() {
+        for (Intent intent : DeviceShortcutManager.buildPermissionSettingsIntents(this)) {
+            try {
+                shortcutPermissionLauncher.launch(intent);
+                return;
+            } catch (ActivityNotFoundException | SecurityException ignored) {
+                // Try the next settings screen candidate.
+            }
+        }
+        Toast.makeText(this, "请手动打开系统设置 → 应用管理 → mj扫码器 → 权限 → 桌面快捷方式", Toast.LENGTH_LONG).show();
     }
 
     private View dotView(int sizeDp, int color) {
@@ -1972,6 +2151,7 @@ public final class MainActivity extends ComponentActivity {
 
     private void launchFromRecord(ScanRecordStore.ScanRecord record) {
         if (isDestroyed() || isFinishing() || record == null) return;
+        invalidatePinRequest();
         if (recordsSheet != null) recordsSheet.dismiss();
         recordsSheet = null;
         dispatchScannedRaw(record.rawCode(), false);
@@ -2445,6 +2625,7 @@ public final class MainActivity extends ComponentActivity {
     @Override
     public void onPause() {
         foreground = false;
+        if (pendingPinShortcutId != null) pinLeftForeground = true;
         super.onPause();
         focusGeneration++;
         focusHintBusy = false;
@@ -2472,6 +2653,10 @@ public final class MainActivity extends ComponentActivity {
 
     @Override
     public void onDestroy() {
+        if (pinReceiverRegistered) {
+            pinReceiverRegistered = false;
+            unregisterReceiver(pinSuccessReceiver);
+        }
         dismissBlockingDialogs();
         if (updateDialog != null) {
             updateDialog.cancelDownload();
@@ -2595,6 +2780,7 @@ public final class MainActivity extends ComponentActivity {
             dialog.setCanceledOnTouchOutside(true);
             dialog.setOnDismissListener(ignored -> {
                 if (recordsSheet != this) return;
+                invalidatePinRequest();
                 recordsSheet = null;
                 if (!returningFromTarget && !hasBlockingModal()) {
                     resumeScanning();

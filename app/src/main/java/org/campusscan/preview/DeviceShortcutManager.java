@@ -1,12 +1,21 @@
 package org.campusscan.preview;
 
+import android.app.AppOpsManager;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentSender;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Process;
+import android.provider.Settings;
 import androidx.core.content.pm.ShortcutInfoCompat;
 import androidx.core.content.pm.ShortcutManagerCompat;
 import androidx.core.graphics.drawable.IconCompat;
@@ -20,8 +29,11 @@ final class DeviceShortcutManager {
     static final String EXTRA_SHORTCUT_ID = "shortcut_id";
     static final String ACTION_PIN_SUCCESS = "org.campusscan.preview.action.PIN_SHORTCUT_DONE";
     static final int MAX_DYNAMIC_SHORTCUTS = 3;
+    private static final int MIUI_OP_INSTALL_SHORTCUT = 10017;
+    private static final String MIUI_PERMISSION_EDITOR = "miui.intent.action.APP_PERM_EDITOR";
 
-    enum PinRequestStatus { REQUESTED, UNSUPPORTED, FAILED }
+    enum PinRequestStatus { REQUESTED, ALREADY_PINNED, PERMISSION_DENIED, UNSUPPORTED, FAILED }
+    enum ShortcutPermissionState { ALLOWED, DENIED, UNKNOWN }
 
     private DeviceShortcutManager() {}
 
@@ -70,17 +82,126 @@ final class DeviceShortcutManager {
         }
     }
 
+    static boolean isAlreadyPinned(Context context, ScanRecord record) {
+        if (record == null || record.shortcutId().isEmpty()) return false;
+        try {
+            for (ShortcutInfoCompat shortcut : ShortcutManagerCompat.getShortcuts(
+                    context, ShortcutManagerCompat.FLAG_MATCH_PINNED)) {
+                if (record.shortcutId().equals(shortcut.getId())) return true;
+            }
+        } catch (RuntimeException ignored) {
+            // The platform's dedicated lookup may still be available.
+        }
+        // A promoted dynamic shortcut can be in the pinned list before its flag is visible.
+        try {
+            ShortcutManager manager = context.getSystemService(ShortcutManager.class);
+            if (manager == null) return false;
+            for (ShortcutInfo shortcut : manager.getPinnedShortcuts()) {
+                if (record.shortcutId().equals(shortcut.getId())) return true;
+            }
+        } catch (RuntimeException ignored) {
+            // A failed lookup shouldn't prevent the user from requesting a pin.
+        }
+        return false;
+    }
+
+    static boolean isXiaomiDevice(String manufacturer, String brand) {
+        return isXiaomiBrand(manufacturer) || isXiaomiBrand(brand);
+    }
+
+    private static boolean isXiaomiBrand(String value) {
+        return "xiaomi".equalsIgnoreCase(value) || "redmi".equalsIgnoreCase(value)
+                || "poco".equalsIgnoreCase(value);
+    }
+
+    private static boolean denied(int mode) {
+        return mode == AppOpsManager.MODE_IGNORED || mode == AppOpsManager.MODE_ERRORED;
+    }
+
+    static ShortcutPermissionState checkShortcutPermission(Context context) {
+        AppOpsManager appOps;
+        String pkg;
+        try {
+            appOps = context.getSystemService(AppOpsManager.class);
+            if (appOps == null) return ShortcutPermissionState.UNKNOWN;
+            pkg = context.getPackageName();
+        } catch (RuntimeException unavailable) {
+            return ShortcutPermissionState.UNKNOWN;
+        }
+        int uid = Process.myUid();
+        try {
+            int mode = appOps.unsafeCheckOpNoThrow("android:request_pin_shortcut", uid, pkg);
+            if (denied(mode)) return ShortcutPermissionState.DENIED;
+        } catch (RuntimeException ignored) {
+            // Some ROMs don't register this operation name. Still try the MIUI check.
+        }
+        if (!isXiaomiDevice(Build.MANUFACTURER, Build.BRAND)) return ShortcutPermissionState.UNKNOWN;
+        try {
+            // This numeric operation is vendor-specific. Android may restrict the overload.
+            int mode = (int) AppOpsManager.class
+                    .getMethod("checkOpNoThrow", int.class, int.class, String.class)
+                    .invoke(appOps, MIUI_OP_INSTALL_SHORTCUT, uid, pkg);
+            if (mode == AppOpsManager.MODE_ALLOWED) return ShortcutPermissionState.ALLOWED;
+            if (denied(mode)) return ShortcutPermissionState.DENIED;
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            // Unknown permission state must leave the normal launcher request available.
+        }
+        return ShortcutPermissionState.UNKNOWN;
+    }
+
+    static PendingIntent buildPinCallback(Context context, String shortcutId) {
+        Intent intent = new Intent(ACTION_PIN_SUCCESS)
+                .setPackage(context.getPackageName())
+                .putExtra(EXTRA_SHORTCUT_ID, shortcutId);
+        return PendingIntent.getBroadcast(context, shortcutId.hashCode(), intent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
     static PinRequestStatus requestPinShortcut(Context context, ScanRecordStore store, ScanRecord record) {
-        if (!isPinSupported(context)) return PinRequestStatus.UNSUPPORTED;
+        return requestPinShortcut(context, store, record, true);
+    }
+
+    static PinRequestStatus requestPinShortcut(Context context, ScanRecordStore store, ScanRecord record,
+                                               boolean withCallback) {
         if (record == null) return PinRequestStatus.FAILED;
+        if (!isPinSupported(context)) return PinRequestStatus.UNSUPPORTED;
         try {
             ScanRecord updated = store.ensureShortcutId(record.id());
             if (updated == null) return PinRequestStatus.FAILED;
-            return ShortcutManagerCompat.requestPinShortcut(context, buildInfo(context, updated), null)
+            if (isAlreadyPinned(context, updated)) {
+                updateShortcut(context, updated);
+                return PinRequestStatus.ALREADY_PINNED;
+            }
+            if (checkShortcutPermission(context) == ShortcutPermissionState.DENIED) {
+                return PinRequestStatus.PERMISSION_DENIED;
+            }
+            IntentSender callback = withCallback
+                    ? buildPinCallback(context, updated.shortcutId()).getIntentSender() : null;
+            return ShortcutManagerCompat.requestPinShortcut(context, buildInfo(context, updated), callback)
                     ? PinRequestStatus.REQUESTED : PinRequestStatus.FAILED;
         } catch (RuntimeException ignored) {
             return PinRequestStatus.FAILED;
         }
+    }
+
+    static List<Intent> buildPermissionSettingsIntents(Context context) {
+        return buildPermissionSettingsIntents(context.getPackageName(),
+                isXiaomiDevice(Build.MANUFACTURER, Build.BRAND));
+    }
+
+    static List<Intent> buildPermissionSettingsIntents(String packageName, boolean xiaomi) {
+        List<Intent> intents = new ArrayList<>();
+        if (xiaomi) {
+            for (String editor : List.of("PermissionsEditorActivity", "AppPermissionsEditorActivity")) {
+                intents.add(new Intent(MIUI_PERMISSION_EDITOR)
+                        .setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions." + editor)
+                        .putExtra("extra_pkgname", packageName));
+            }
+            intents.add(new Intent(MIUI_PERMISSION_EDITOR).putExtra("extra_pkgname", packageName));
+        }
+        intents.add(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", packageName, null)));
+        return intents;
     }
 
     static void updateShortcut(Context context, ScanRecord record) {

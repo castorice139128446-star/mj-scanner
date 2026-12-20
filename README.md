@@ -4,6 +4,12 @@ mj扫码器是一款**适用于昌吉学院校园日常设备二维码**的轻�
 
 [官网下载](https://laodakebiao.top/apps/mj-scanner/) · [GitHub Releases](https://github.com/castorice139128446-star/mj-scanner/releases/latest)
 
+## v1.3.1（versionCode 23）
+
+- **修复小米澎湃OS / MIUI 及国产系统「添加到桌面」无弹窗问题**：
+  - 清单补全标准普通权限 `com.android.launcher.permission.INSTALL_SHORTCUT`，确保国产系统桌面正常识别快捷方式请求并在权限页展示「桌面快捷方式」开关。
+  - 新增已固定检测（重复点击提示「已在桌面快捷方式中」）、系统广播成功回调与静默拦截自动检测；检测到系统拦截或权限未开时，自动弹出清晰引导弹窗，点 **「去开启权限」** 一键直达小米安全中心本应用权限页（自动兜底系统应用详情页），返回后点 **「重试添加到桌面」** 即可成功创建图标。
+
 ## v1.3.0（versionCode 22）
 
 - **常用设备「置顶收藏」与一触直达**：
@@ -42,16 +48,16 @@ mj扫码器是一款**适用于昌吉学院校园日常设备二维码**的轻�
 
 ## Release 安装包
 
-当前版本为 **v1.3.0（versionCode 22）**，支持 Android 12 及以上。
+当前版本为 **v1.3.1（versionCode 23）**，支持 Android 12 及以上。
 
 | 安装包 | 适用架构 | 大小 |
 | --- | --- | ---: |
-| `mj-scanner-1.3.0-arm64-v8a.apk` | `arm64-v8a`（推荐，官网高速直链） | 8,654,122 字节（8.25 MiB） |
-| `mj-scanner-1.3.0-universal.apk` | `arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64` | 24,154,134 字节（23.04 MiB） |
+| `mj-scanner-1.3.1-arm64-v8a.apk` | `arm64-v8a`（推荐，官网高速直链） | 8,670,538 字节（8.27 MiB） |
+| `mj-scanner-1.3.1-universal.apk` | `arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64` | 24,170,550 字节（23.05 MiB） |
 
 ## 权限与网络
 
-主清单仅声明 `CAMERA`、`INTERNET` 和 `REQUEST_INSTALL_PACKAGES`（用于应用内更新拉起系统安装页），不新增震动、存储或传感器权限。二维码识别与设备记录均完全保存在本机，不上传任何扫码历史。
+主清单仅声明 `CAMERA`、`INTERNET`、`REQUEST_INSTALL_PACKAGES`（用于应用内更新拉起系统安装页）与普通桌面权限 `com.android.launcher.permission.INSTALL_SHORTCUT`（用于兼容国产系统桌面快捷方式开关），不新增敏感、震动、存储或传感器权限。二维码识别与设备记录均完全保存在本机，不上传任何扫码历史。
 
 应用内的 HTTPS 请求仅用于以下功能：
 
