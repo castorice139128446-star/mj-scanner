@@ -9,8 +9,8 @@ android {
         applicationId 'org.campusscan.preview'
         minSdk 31
         targetSdk 36
-        versionCode 20
-        versionName '1.2.0'
+        versionCode 21
+        versionName '1.2.1'
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     signingConfigs {
@@ -60,6 +60,7 @@ dependencies {
     implementation 'androidx.camera:camera-lifecycle:1.6.2'
     implementation 'androidx.camera:camera-view:1.6.2'
     implementation 'com.google.mlkit:barcode-scanning:17.3.0'
+    implementation 'com.google.zxing:core:3.5.3'
     implementation 'androidx.lifecycle:lifecycle-runtime:2.11.0'
     implementation 'androidx.lifecycle:lifecycle-viewmodel-savedstate:2.11.0'
     implementation 'androidx.lifecycle:lifecycle-livedata:2.11.0'

@@ -45,7 +45,6 @@ import androidx.core.content.FileProvider;
 import androidx.core.content.IntentCompat;
 import androidx.core.os.BundleCompat;
 import com.google.common.util.concurrent.ListenableFuture;
-import com.google.android.gms.tasks.Task;
 import com.google.mlkit.vision.barcode.*;
 import com.google.mlkit.vision.barcode.common.Barcode;
 import com.google.mlkit.vision.common.InputImage;
@@ -100,6 +99,7 @@ public final class MainActivity extends ComponentActivity {
     private enum Tone { IDLE, ACCENT, OK, WARN }
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService photoExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService ujingExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean processing = new AtomicBoolean(false);
@@ -132,7 +132,7 @@ public final class MainActivity extends ComponentActivity {
     private UjingAuthStore ujingAuth;
     private ScanRecordStore recordStore;
     private SharedPreferences updatePrefs;
-    private AlertDialog ujingDialog, otherQrDialog, renameDialog, clearRecordsDialog;
+    private AlertDialog ujingDialog, otherQrDialog, renameDialog, deleteRecordDialog, clearRecordsDialog;
     private RecordsSheet recordsSheet;
     private UpdateDownloadDialog updateDialog;
     private UjingLoginForm ujingForm;
@@ -143,13 +143,13 @@ public final class MainActivity extends ComponentActivity {
     private volatile boolean paused, foreground, hasFlashUnit, darkEnvironment;
     private volatile boolean torch;
     private boolean starting, returningFromTarget, askedPermission;
-    private int photoGeneration;
+    private volatile int photoGeneration;
     private boolean ignoreTapForScale;
     private boolean focusHintBusy;
     private int focusGeneration;
     private int bottomSystemInset;
-    private int currentVersionCode = 20;
-    private String currentVersionName = "1.2.0";
+    private int currentVersionCode = 21;
+    private String currentVersionName = "1.2.1";
 
     private final ActivityResultLauncher<Intent> installPermissionLauncher = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), ignored -> {
@@ -252,6 +252,7 @@ public final class MainActivity extends ComponentActivity {
         if (ujingForm != null) ujingForm.cancelTimer();
         ujingForm = null;
         if (renameDialog != null) renameDialog.dismiss();
+        if (deleteRecordDialog != null) deleteRecordDialog.dismiss();
         if (clearRecordsDialog != null) clearRecordsDialog.dismiss();
     }
 
@@ -1612,46 +1613,36 @@ public final class MainActivity extends ComponentActivity {
         recoveryCode = null;
         recovery.setVisibility(View.GONE);
         setStatus("正在识别图片…", Tone.ACCENT);
-        // A remote content provider may block while it opens or decodes the shared image.
-        executor.execute(() -> {
-            try {
-                InputImage image = InputImage.fromFilePath(this, uri);
-                runOnUiThread(() -> recognizePhoto(image, generation));
-            } catch (Exception ex) {
-                runOnUiThread(() -> {
-                    if (isDestroyed() || isFinishing() || generation != photoGeneration) return;
+        photoExecutor.execute(() -> {
+            PhotoQrDecoder.DecodeResult result = PhotoQrDecoder.decodeUri(
+                getApplicationContext(), uri, scanner,
+                () -> isDestroyed() || isFinishing() || generation != photoGeneration);
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing() || generation != photoGeneration) return;
+                if (result.status() == PhotoQrDecoder.Status.CANCELLED) {
+                    paused = false;
+                    setStatus("已取消图片识别", Tone.IDLE);
+                } else if (result.status() == PhotoQrDecoder.Status.FOUND) {
+                    setStatus("已识别图片中的二维码", Tone.OK);
+                    handleCode(result.rawValue());
+                } else if (result.status() == PhotoQrDecoder.Status.UNREADABLE) {
                     paused = false;
                     setStatus(readError, Tone.WARN);
-                });
-            }
-        });
-    }
-
-    private void recognizePhoto(InputImage image, int generation) {
-        if (isDestroyed() || isFinishing() || generation != photoGeneration) return;
-        Task<List<Barcode>> recognition;
-        try {
-            recognition = scanner.process(image);
-        } catch (RuntimeException ex) {
-            paused = false;
-            setStatus("图片识别失败，请换一张照片", Tone.WARN);
-            return;
-        }
-        recognition.addOnCompleteListener(task -> {
-            if (isDestroyed() || isFinishing() || generation != photoGeneration) return;
-            String raw = task.isSuccessful() ? firstCode(task.getResult()) : null;
-            if (raw == null) {
-                paused = false;
-                setStatus(task.isSuccessful() ? "没有识别到二维码，请选择更清晰的照片"
-                    : "图片识别失败，请换一张照片", Tone.WARN);
-            } else {
-                handleCode(raw);
-            }
+                } else {
+                    paused = false;
+                    setStatus("未识别到二维码，可裁剪放大二维码区域后再试", Tone.WARN);
+                }
+            });
         });
     }
 
     private static String firstCode(List<Barcode> codes) {
-        for (Barcode code : codes) if (code.getRawValue() != null) return code.getRawValue();
+        for (Barcode code : codes) {
+            String raw = code.getRawValue();
+            if (raw != null && !raw.isEmpty()) return raw;
+            String display = code.getDisplayValue();
+            if (display != null && !display.isEmpty()) return display;
+        }
         return null;
     }
 
@@ -2016,6 +2007,8 @@ public final class MainActivity extends ComponentActivity {
             updateDialog.cancelDownload();
             updateDialog.dialog.dismiss();
         }
+        ++photoGeneration;
+        photoExecutor.shutdownNow();
         ujingExecutor.shutdownNow();
         updateExecutor.shutdownNow();
         if (provider != null) provider.unbindAll();
@@ -2320,11 +2313,7 @@ public final class MainActivity extends ComponentActivity {
             card.addView(editBtn, editLp);
 
             ImageView deleteBtn = cardIconAction(R.drawable.ic_delete, MUTED, "删除 " + titleText);
-            deleteBtn.setOnClickListener(v -> {
-                recordStore.delete(record.id());
-                refresh();
-                setStatus("已删除记录", Tone.IDLE);
-            });
+            deleteBtn.setOnClickListener(v -> showDeleteRecordConfirm(record, this::refresh));
             card.addView(deleteBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
 
             return card;
@@ -2477,6 +2466,84 @@ public final class MainActivity extends ComponentActivity {
                 | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         }
         input.requestFocus();
+    }
+
+    private void showDeleteRecordConfirm(ScanRecordStore.ScanRecord record, Runnable onDeleted) {
+        if (record == null) return;
+        if (deleteRecordDialog != null) deleteRecordDialog.dismiss();
+
+        LinearLayout content = dialogContainer();
+        content.addView(dialogPill("确认删除", DANGER_BG, DANGER, DANGER_LINE));
+
+        TextView title = text("删除这条设备记录？", 20, FG);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(10), 0, dp(8));
+        content.addView(title);
+
+        // 展示即将删除的目标记录卡片，防止手滑删错常用设备
+        int brandColor = categoryColor(record.category());
+        LinearLayout previewBox = new LinearLayout(this);
+        previewBox.setOrientation(LinearLayout.HORIZONTAL);
+        previewBox.setGravity(Gravity.CENTER_VERTICAL);
+        previewBox.setPadding(dp(12), dp(11), dp(12), dp(11));
+        previewBox.setBackground(shape(SURFACE_WELL, 16, LINE));
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(-1, -2);
+        pbLp.bottomMargin = dp(4);
+        content.addView(previewBox, pbLp);
+
+        TextView emblem = text(categoryMonogram(record.category()), 15, brandColor);
+        emblem.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        emblem.setGravity(Gravity.CENTER);
+        emblem.setBackground(shape(categorySoftBg(record.category()), 11, categorySoftStroke(record.category())));
+        emblem.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams emLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        emLp.rightMargin = dp(10);
+        previewBox.addView(emblem, emLp);
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        previewBox.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+
+        String displayName = record.displayName().isEmpty() ? "二维码" : record.displayName();
+        TextView nameView = text(displayName, 14.5f, FG);
+        nameView.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        nameView.setSingleLine(true);
+        nameView.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(nameView);
+
+        String sub = record.codeSummary().isEmpty()
+            ? categoryName(record.category())
+            : categoryName(record.category()) + " · " + record.codeSummary();
+        TextView subView = text(sub, 12, MUTED);
+        subView.setSingleLine(true);
+        subView.setEllipsize(TextUtils.TruncateAt.END);
+        subView.setPadding(0, dp(2), 0, 0);
+        info.addView(subView);
+
+        addDialogText(content, "删除后无法恢复，下次扫码仍可重新保存。", MUTED);
+
+        AlertDialog dialog = createStyledDialog(content, DANGER_LINE);
+        deleteRecordDialog = dialog;
+
+        LinearLayout actions = new LinearLayout(this);
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(-1, -2);
+        actLp.topMargin = dp(6);
+        content.addView(actions, actLp);
+        Button cancel = secondaryButton("取消");
+        Button confirm = dangerButton("确认删除");
+        addAction(actions, cancel, 48);
+        addAction(actions, confirm, 48);
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        confirm.setOnClickListener(v -> {
+            recordStore.delete(record.id());
+            if (onDeleted != null) onDeleted.run();
+            setStatus("已删除记录", Tone.IDLE);
+            dialog.dismiss();
+        });
+        dialog.setOnDismissListener(ignored -> {
+            if (deleteRecordDialog == dialog) deleteRecordDialog = null;
+        });
+        dialog.show();
     }
 
     private void showClearRecordsConfirm(Runnable onCleared) {
