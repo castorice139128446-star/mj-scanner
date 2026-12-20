@@ -31,6 +31,8 @@ import com.google.zxing.qrcode.QRCodeReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
@@ -46,11 +48,23 @@ final class PhotoQrDecoder {
 
     enum Status { FOUND, NOT_FOUND, UNREADABLE, CANCELLED }
 
-    record DecodeResult(Status status, String rawValue) {
-        static DecodeResult found(String value) { return new DecodeResult(Status.FOUND, value); }
-        static DecodeResult notFound() { return new DecodeResult(Status.NOT_FOUND, null); }
-        static DecodeResult unreadable() { return new DecodeResult(Status.UNREADABLE, null); }
-        static DecodeResult cancelled() { return new DecodeResult(Status.CANCELLED, null); }
+    record DecodeResult(Status status, List<String> rawValues) {
+        DecodeResult {
+            rawValues = rawValues == null ? Collections.emptyList() : List.copyOf(rawValues);
+        }
+
+        String rawValue() { return rawValues.isEmpty() ? null : rawValues.get(0); }
+        boolean hasMultiple() { return rawValues.size() > 1; }
+        static DecodeResult found(String value) { return foundAll(List.of(value)); }
+        static DecodeResult foundAll(List<String> values) { return new DecodeResult(Status.FOUND, values); }
+        static DecodeResult notFound() { return new DecodeResult(Status.NOT_FOUND, List.of()); }
+        static DecodeResult unreadable() { return new DecodeResult(Status.UNREADABLE, List.of()); }
+        static DecodeResult cancelled() { return new DecodeResult(Status.CANCELLED, List.of()); }
+    }
+
+    @FunctionalInterface
+    interface MultiBitmapScanner {
+        List<String> scanAll(Bitmap bitmap) throws Exception;
     }
 
     @FunctionalInterface
@@ -74,7 +88,7 @@ final class PhotoQrDecoder {
             if (isCancelled(cancelled)) return DecodeResult.cancelled();
             if (context == null || uri == null) return DecodeResult.unreadable();
             base = loadBitmap(context.getContentResolver(), uri);
-            return decodeBitmap(base, mlKitScanner == null ? null : new MlKitPass(mlKitScanner), cancelled);
+            return decodeBitmapMulti(base, mlKitScanner == null ? null : new MlKitPass(mlKitScanner), cancelled);
         } catch (IOException | RuntimeException | OutOfMemoryError e) {
             return DecodeResult.unreadable();
         } finally {
@@ -85,12 +99,18 @@ final class PhotoQrDecoder {
     /** The caller owns source. Each scanner borrows its candidate only for the duration of scan. */
     static DecodeResult decodeBitmap(Bitmap source, BitmapScanner primaryScanner,
                                      BooleanSupplier cancelled) {
+        return decodeBitmapMulti(source, primaryScanner == null ? null
+                : bitmap -> Collections.singletonList(primaryScanner.scan(bitmap)), cancelled);
+    }
+
+    static DecodeResult decodeBitmapMulti(Bitmap source, MultiBitmapScanner primaryScanner,
+                                          BooleanSupplier cancelled) {
         try {
             if (isCancelled(cancelled)) return DecodeResult.cancelled();
             if (source == null || source.isRecycled()) return DecodeResult.unreadable();
             PhotoQrDecoder decoder = new PhotoQrDecoder(source, cancelled);
-            String value = decoder.runPasses(primaryScanner);
-            return value == null ? DecodeResult.notFound() : DecodeResult.found(value);
+            List<String> values = decoder.runPasses(primaryScanner);
+            return values.isEmpty() ? DecodeResult.notFound() : DecodeResult.foundAll(values);
         } catch (CancellationException e) {
             return DecodeResult.cancelled();
         } catch (RuntimeException | OutOfMemoryError e) {
@@ -106,73 +126,76 @@ final class PhotoQrDecoder {
         if (isCancelled(cancelled)) throw new CancellationException();
     }
 
-    private String runPasses(BitmapScanner primary) {
+    private List<String> runPasses(MultiBitmapScanner primary) {
         int edge = Math.max(source.getWidth(), source.getHeight());
-        String value;
+        List<String> values;
         if (primary != null) {
-            value = scanPadded(primary, null, STANDARD_EDGE);
-            if (value != null) return value;
+            values = scanPadded(primary, null, STANDARD_EDGE);
+            if (!values.isEmpty()) return values;
+
+            // Only a full-frame miss warrants the remaining scales and crops.
             if (edge > 800) {
-                value = scanPadded(primary, null, COMPACT_EDGE);
-                if (value != null) return value;
+                values = scanPadded(primary, null, COMPACT_EDGE);
+                if (!values.isEmpty()) return values;
             }
             if (edge > 1400) {
-                value = scanPadded(primary, null, MAX_DECODE_LONG_EDGE);
-                if (value != null) return value;
+                values = scanPadded(primary, null, MAX_DECODE_LONG_EDGE);
+                if (!values.isEmpty()) return values;
             }
         }
 
         List<Rect> crops = computeCropRects(source.getWidth(), source.getHeight());
         if (primary != null) {
             for (Rect crop : crops) {
-                value = scanPadded(primary, crop, STANDARD_EDGE);
-                if (value != null) return value;
+                values = scanPadded(primary, crop, STANDARD_EDGE);
+                if (!values.isEmpty()) return values;
             }
-            value = scanEnhanced(primary, null, true);
-            if (value != null) return value;
+            values = scanEnhanced(primary, null, true);
+            if (!values.isEmpty()) return values;
             if (!crops.isEmpty()) {
-                value = scanEnhanced(primary, crops.get(0), true);
-                if (value != null) return value;
+                values = scanEnhanced(primary, crops.get(0), true);
+                if (!values.isEmpty()) return values;
             }
         }
 
-        BitmapScanner zxing = bitmap -> decodeWithZxing(bitmap, cancelled);
-        value = scanPadded(zxing, null, STANDARD_EDGE);
-        if (value != null) return value;
+        MultiBitmapScanner zxing = bitmap ->
+                Collections.singletonList(decodeWithZxing(bitmap, cancelled));
+        values = scanPadded(zxing, null, STANDARD_EDGE);
+        if (!values.isEmpty()) return values;
         // ZXing already tries both polarities on each bitmap.
-        value = scanEnhanced(zxing, null, false);
-        if (value != null) return value;
+        values = scanEnhanced(zxing, null, false);
+        if (!values.isEmpty()) return values;
         if (edge > 800) {
-            value = scanPadded(zxing, null, COMPACT_EDGE);
-            if (value != null) return value;
+            values = scanPadded(zxing, null, COMPACT_EDGE);
+            if (!values.isEmpty()) return values;
         }
         for (Rect crop : crops) {
-            value = scanPadded(zxing, crop, STANDARD_EDGE);
-            if (value != null) return value;
+            values = scanPadded(zxing, crop, STANDARD_EDGE);
+            if (!values.isEmpty()) return values;
         }
         // Even a slight resample can destroy a two-pixel module. Only retry tiles
         // that were downscaled above, bounded by the largest 62% camera quadrant.
         for (Rect crop : crops) {
             int cropEdge = Math.max(crop.width(), crop.height());
             if (cropEdge > STANDARD_EDGE && cropEdge <= Math.round(MAX_DECODE_LONG_EDGE * 0.62f)) {
-                value = scanPadded(zxing, crop, cropEdge);
-                if (value != null) return value;
+                values = scanPadded(zxing, crop, cropEdge);
+                if (!values.isEmpty()) return values;
             }
         }
-        return null;
+        return List.of();
     }
 
-    private String scanPadded(BitmapScanner scanner, Rect region, int edge) {
+    private List<String> scanPadded(MultiBitmapScanner scanner, Rect region, int edge) {
         checkCancelled();
         return scanOwned(scanner, padOnWhite(source, region, edge));
     }
 
-    private String scanEnhanced(BitmapScanner scanner, Rect region, boolean tryInverted) {
+    private List<String> scanEnhanced(MultiBitmapScanner scanner, Rect region, boolean tryInverted) {
         checkCancelled();
         Bitmap padded = padOnWhite(source, region, STANDARD_EDGE);
         try {
-            String value = scanOwned(scanner, toContrastGrayscale(padded, false));
-            if (value != null || !tryInverted) return value;
+            List<String> values = scanOwned(scanner, toContrastGrayscale(padded, false));
+            if (!values.isEmpty() || !tryInverted) return values;
             checkCancelled();
             return scanOwned(scanner, toContrastGrayscale(padded, true));
         } finally {
@@ -180,28 +203,28 @@ final class PhotoQrDecoder {
         }
     }
 
-    private String scanOwned(BitmapScanner scanner, Bitmap candidate) {
+    private List<String> scanOwned(MultiBitmapScanner scanner, Bitmap candidate) {
         try {
             checkCancelled();
-            String value;
+            List<String> values;
             try {
-                value = scanner.scan(candidate);
+                values = scanner.scanAll(candidate);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new CancellationException();
             } catch (Exception ignored) {
                 // A failed pass (including a timeout) leaves the remaining passes available.
-                value = null;
+                values = List.of();
             }
             checkCancelled();
-            return value == null || value.isEmpty() ? null : value;
+            return scanner instanceof MlKitPass ? values : distinctValues(values);
         } finally {
             if (scanner instanceof MlKitPass mlKit) mlKit.release(candidate);
             else candidate.recycle();
         }
     }
 
-    private static final class MlKitPass implements BitmapScanner {
+    private static final class MlKitPass implements MultiBitmapScanner {
         private final BarcodeScanner scanner;
         private Task<List<Barcode>> pending;
 
@@ -209,9 +232,9 @@ final class PhotoQrDecoder {
             this.scanner = scanner;
         }
 
-        @Override public String scan(Bitmap bitmap) throws Exception {
+        @Override public List<String> scanAll(Bitmap bitmap) throws Exception {
             pending = scanner.process(InputImage.fromBitmap(bitmap, 0));
-            return scanWithMlKit(pending);
+            return scanAllWithMlKit(pending);
         }
 
         void release(Bitmap bitmap) {
@@ -225,14 +248,23 @@ final class PhotoQrDecoder {
         }
     }
 
-    private static String scanWithMlKit(Task<List<Barcode>> task) throws Exception {
+    private static List<String> scanAllWithMlKit(Task<List<Barcode>> task) throws Exception {
+        List<String> values = new ArrayList<>();
         for (Barcode code : Tasks.await(task, 5, TimeUnit.SECONDS)) {
-            String raw = code.getRawValue();
-            if (raw != null && !raw.isEmpty()) return raw;
-            String display = code.getDisplayValue();
-            if (display != null && !display.isEmpty()) return display;
+            values.add(BarcodeSelector.usableValue(code));
         }
-        return null;
+        return distinctValues(values);
+    }
+
+    private static List<String> distinctValues(List<String> values) {
+        if (values == null || values.isEmpty()) return List.of();
+        LinkedHashSet<String> distinct = new LinkedHashSet<>();
+        for (String value : values) {
+            if (value == null) continue;
+            String trimmed = value.trim();
+            if (!trimmed.isEmpty()) distinct.add(trimmed);
+        }
+        return List.copyOf(distinct);
     }
 
     static List<Rect> computeCropRects(int width, int height) {

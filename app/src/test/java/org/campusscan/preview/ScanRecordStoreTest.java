@@ -6,6 +6,7 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.List;
 import org.campusscan.preview.ScanRecordStore.Category;
+import org.campusscan.preview.ScanRecordStore.PinStatus;
 import org.campusscan.preview.ScanRecordStore.ScanRecord;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -228,5 +229,156 @@ public class ScanRecordStoreTest {
         assertEquals("1 天前", formatRelativeTime(then, then + 86_400_000));
         assertEquals("6 天前", formatRelativeTime(then, then + 7 * 86_400_000L - 1));
         assertEquals("12-18", formatRelativeTime(then, then + 7 * 86_400_000L));
+    }
+
+    @Test public void pinsHaveStableOrderAndResolveTiesByLastUse() {
+        ScanRecord a = store.recordScan("a", 10);
+        ScanRecord b = store.recordScan("b", 20);
+        ScanRecord c = store.recordScan("c", 30);
+        ScanRecord d = store.recordScan("d", 40);
+        assertEquals(PinStatus.PINNED, store.togglePin(a.id(), 100).status());
+        ScanRecord first = store.togglePin(b.id(), 50).record();
+        ScanRecord second = store.togglePin(c.id(), 100).record();
+        assertEquals(List.of(first, second, store.findByRaw("a")), store.listPinned());
+        ScanRecord recent = store.recordScan("a", 500);
+        assertEquals(List.of(first, recent, second, d), new ScanRecordStore(context).listAll());
+        assertThrows(UnsupportedOperationException.class, () -> store.listPinned().clear());
+    }
+
+    @Test public void pinLimitDoesNotWriteAndUnpinFreesSlot() {
+        assertEquals(PinStatus.NOT_FOUND, store.togglePin("missing").status());
+        for (int i = 1; i <= 3; i++) store.togglePin(store.recordScan("p" + i, i).id(), i);
+        ScanRecord fourth = store.recordScan("fourth", 10);
+        String before = preferences.getString("records_v1", null);
+        assertEquals(PinStatus.LIMIT_REACHED, store.togglePin(fourth.id()).status());
+        assertEquals(before, preferences.getString("records_v1", null));
+        ScanRecordStore.PinResult result = store.togglePin(store.findByRaw("p1").id());
+        assertEquals(PinStatus.UNPINNED, result.status());
+        assertFalse(result.record().pinned());
+        assertEquals(0, result.record().pinnedAt());
+        assertEquals(PinStatus.PINNED, store.togglePin(fourth.id()).status());
+        assertEquals(3, new ScanRecordStore(context).listPinned().size());
+    }
+
+    @Test public void oldestUnnamedPinSurvivesEvictionAlongsideNamedRecord() {
+        ScanRecord pin = store.togglePin(store.recordScan("old", 1).id(), 2).record();
+        ScanRecord named = store.rename(store.recordScan(SN, 2).id(), "常用");
+        for (int i = 3; i <= 60; i++) store.recordScan("other" + i, i);
+        ScanRecordStore reloaded = new ScanRecordStore(context);
+        assertEquals(50, reloaded.count());
+        assertEquals(List.of(pin), reloaded.listPinned());
+        assertEquals(named, reloaded.findByRaw(SN));
+        assertNull(reloaded.findByRaw("other12"));
+        assertNotNull(reloaded.findByRaw("other13"));
+    }
+
+    @Test public void legacyJsonMigratesWithDefaultsAndKeepsNameAndUsage() throws Exception {
+        JSONObject old = new JSONObject().put("rawCode", SN).put("customName", "旧设备")
+                .put("lastUsedAt", 42).put("useCount", 7);
+        preferences.edit().putString("records_v1", new JSONArray().put(old).toString()).apply();
+        ScanRecord previous = store.findByRaw(SN);
+        assertFalse(previous.pinned());
+        assertEquals(0L, previous.pinnedAt());
+        assertEquals("", previous.shortcutId());
+        ScanRecord current = store.recordScan(SN, 43);
+        assertEquals("旧设备", current.displayName());
+        assertEquals(8, current.useCount());
+        JSONObject json = new JSONArray(preferences.getString("records_v1", "")).getJSONObject(0);
+        assertFalse(json.getBoolean("pinned"));
+        assertEquals(0L, json.getLong("pinnedAt"));
+        assertFalse(json.has("shortcutId"));
+        assertEquals(current, new ScanRecordStore(context).findById(previous.id()));
+    }
+
+    @Test public void reloadKeepsOnlyEarliestValidPinsEvenWhenAllRecordsAreNamed() throws Exception {
+        JSONArray array = new JSONArray();
+        for (int i = 0; i < 52; i++) {
+            array.put(new JSONObject().put("rawCode", "item" + i).put("customName", "设备" + i)
+                    .put("lastUsedAt", i).put("useCount", 1).put("pinned", i < 5)
+                    .put("pinnedAt", i == 1 ? "bad" : i == 0 ? 1 : 100 - i));
+        }
+        preferences.edit().putString("records_v1", array.toString()).apply();
+        assertEquals(50, store.count());
+        assertEquals(List.of(store.findByRaw("item0"), store.findByRaw("item4"), store.findByRaw("item3")),
+                store.listPinned());
+        assertNull(store.findByRaw("item1"));
+        assertNull(store.findByRaw("item2"));
+    }
+
+    @Test public void outcomeUsesCanonicalIdentityAndRescanKeepsAllMetadata() {
+        assertNull(store.recordScanWithOutcome("  "));
+        ScanRecordStore.RecordOutcome created = store.recordScanWithOutcome(SN);
+        assertTrue(created.newlyCreated());
+        String id = created.record().id();
+        store.togglePin(id, 123);
+        String shortcut = store.ensureShortcutId(id).shortcutId();
+        store.rename(id, "东区");
+        ScanRecordStore.RecordOutcome repeated = store.recordScanWithOutcome(SN + "&from=photo", 456);
+        assertFalse(repeated.newlyCreated());
+        ScanRecord record = new ScanRecordStore(context).findByRaw(SN);
+        assertEquals(repeated.record(), record);
+        assertEquals("东区", record.customName());
+        assertTrue(record.isCampusDevice());
+        assertTrue(record.pinned());
+        assertEquals(123, record.pinnedAt());
+        assertEquals(shortcut, record.shortcutId());
+        assertEquals(2, record.useCount());
+    }
+
+    @Test public void shortcutIdsAreOpaqueUniqueStableAndNeverMatchEmptyInput() {
+        assertNull(store.ensureShortcutId("missing"));
+        ScanRecord first = store.recordScan(SN, 1);
+        assertNull(store.findByShortcutId(""));
+        assertNull(store.findByShortcutId(null));
+        ScanRecord saved = store.ensureShortcutId(first.id());
+        assertTrue(saved.shortcutId().matches("sc_[0-9a-f]{16}"));
+        assertEquals(saved, store.ensureShortcutId(first.id()));
+        String second = store.ensureShortcutId(store.recordScan(XIAOLIAN).id()).shortcutId();
+        assertNotEquals(saved.shortcutId(), second);
+        ScanRecordStore reloaded = new ScanRecordStore(context);
+        assertEquals(saved, reloaded.findByShortcutId(saved.shortcutId()));
+        assertNull(reloaded.findByShortcutId(SN));
+        assertEquals(saved, reloaded.deleteAndReturn(saved.id()));
+        assertNull(reloaded.findByShortcutId(saved.shortcutId()));
+        assertNull(reloaded.deleteAndReturn(saved.id()));
+        assertNotEquals(saved.shortcutId(), reloaded.ensureShortcutId(reloaded.recordScan(SN).id()).shortcutId());
+    }
+
+    @Test public void otherUjingExcludesCanonicalIdAndHonorsPinOrderAndLimit() {
+        String prefix = "https://q.ujing.com.cn/ucqrc/index.html?cd=76040223090300114";
+        ScanRecord old = store.togglePin(store.recordScan(prefix + "1", 1).id(), 10).record();
+        ScanRecord next = store.recordScan(prefix + "2", 2);
+        ScanRecord recent = store.recordScan(prefix + "3", 3);
+        store.recordScan(prefix + "4", 4);
+        store.recordScan(SN, 5);
+        assertEquals(List.of(old, recent, next), store.listOtherUjing(prefix + "4&from=x", 8));
+        assertEquals(List.of(old, recent), store.listOtherUjing(prefix + "4", 2));
+        assertTrue(store.listOtherUjing(null, 0).isEmpty());
+        assertEquals(4, store.listOtherUjing(null, 10).size());
+    }
+
+    @Test public void bulkRemovalReturnsSnapshotsIncludingShortcutIds() {
+        ScanRecord device = store.ensureShortcutId(store.recordScan(SN, 1).id());
+        ScanRecord other = store.recordScan("text", 2);
+        store.togglePin(other.id(), 10);
+        ScanRecord pinned = store.ensureShortcutId(other.id());
+        ScanRecord web = store.recordScan("https://example.com/", 3);
+        assertFalse(web.isCampusDevice());
+        assertEquals(2, store.countNonCampus());
+        assertEquals(List.of(pinned, web), store.deleteNonCampus());
+        assertEquals(0, store.countNonCampus());
+        assertTrue(store.deleteNonCampus().isEmpty());
+        assertEquals(List.of(device), new ScanRecordStore(context).listAll());
+        assertEquals(List.of(device), store.clearAllAndReturn());
+        assertTrue(new ScanRecordStore(context).listAll().isEmpty());
+    }
+
+    @Test public void washerSuggestionsRankPinnedDevicesByRecencyBeforeTruncating() {
+        String prefix = "https://q.ujing.com.cn/ucqrc/index.html?cd=76040223090300114";
+        ScanRecord first = store.togglePin(store.recordScan(prefix + "1", 1).id(), 10).record();
+        ScanRecord second = store.togglePin(store.recordScan(prefix + "2", 2).id(), 20).record();
+        store.recordScan(prefix + "3", 3);
+        assertEquals(List.of(first, second), store.listPinned());
+        assertEquals(List.of(second), store.listOtherUjing(null, 1));
     }
 }

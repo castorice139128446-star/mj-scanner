@@ -11,6 +11,7 @@ import com.google.mlkit.common.internal.CommonComponentRegistrar;
 import com.google.mlkit.common.sdkinternal.MlKitContext;
 import com.google.mlkit.vision.barcode.BarcodeScanner;
 import com.google.mlkit.vision.barcode.common.Barcode;
+import com.google.mlkit.vision.barcode.common.internal.BarcodeSource;
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.common.internal.VisionCommonRegistrar;
 import com.google.zxing.BarcodeFormat;
@@ -383,5 +384,117 @@ public class PhotoQrDecoderTest {
             pending.setResult(List.of());
         }
         assertTrue(input.get().isRecycled());
+    }
+
+    @Test public void multipleValuesTrimAndDeduplicateInOrderAndStopAfterFirstPass() {
+        Bitmap source = solid(1600, 1200, Color.WHITE);
+        AtomicInteger calls = new AtomicInteger();
+        try {
+            DecodeResult result = decodeBitmapMulti(source, bitmap -> {
+                calls.incrementAndGet();
+                assertEquals(1434, bitmap.getWidth());
+                return java.util.Arrays.asList(null, "  B ", "A", "B", "  ", "A");
+            }, () -> false);
+            assertEquals(1, calls.get());
+            assertEquals(Status.FOUND, result.status());
+            assertTrue(result.hasMultiple());
+            assertEquals(List.of("B", "A"), result.rawValues());
+            assertEquals("B", result.rawValue());
+            assertThrows(UnsupportedOperationException.class, () -> result.rawValues().clear());
+            assertFalse(source.isRecycled());
+        } finally {
+            source.recycle();
+        }
+    }
+
+    @Test public void duplicatesProduceOneSinglePassHit() {
+        Bitmap source = solid(400, 400, Color.WHITE);
+        AtomicInteger calls = new AtomicInteger();
+        try {
+            DecodeResult result = decodeBitmapMulti(source, bitmap -> {
+                calls.incrementAndGet();
+                return List.of(TEXT, " " + TEXT, TEXT);
+            }, null);
+            assertEquals(1, calls.get());
+            assertFalse(result.hasMultiple());
+            assertEquals(DecodeResult.found(TEXT), result);
+            assertEquals(TEXT, result.rawValue());
+        } finally {
+            source.recycle();
+        }
+    }
+
+    @Test public void emptyFastPassAllowsMultiHitOnCompactPass() {
+        Bitmap source = solid(1600, 1200, Color.WHITE);
+        List<Integer> widths = new ArrayList<>();
+        try {
+            DecodeResult result = decodeBitmapMulti(source, bitmap -> {
+                widths.add(bitmap.getWidth());
+                return widths.size() == 1 ? List.of() : List.of("one", "two");
+            }, null);
+            assertEquals(List.of(1434, 806), widths);
+            assertEquals(DecodeResult.foundAll(List.of("one", "two")), result);
+        } finally {
+            source.recycle();
+        }
+    }
+
+    @Test public void blankMultiPassStillFallsBackToZxing() throws Exception {
+        Bitmap source = qr(8, 4, Color.BLACK, Color.WHITE);
+        try {
+            assertEquals(DecodeResult.found(TEXT), decodeBitmapMulti(source, bitmap -> List.of(" "), null));
+        } finally {
+            source.recycle();
+        }
+    }
+
+    @Test public void resultCopiesCallerListAndHandlesAbsentValues() {
+        List<String> values = new ArrayList<>(List.of("a", "b"));
+        DecodeResult result = DecodeResult.foundAll(values);
+        values.clear();
+        assertEquals(List.of("a", "b"), result.rawValues());
+        assertEquals(DecodeResult.notFound(), new DecodeResult(Status.NOT_FOUND, null));
+        assertNull(DecodeResult.unreadable().rawValue());
+        assertFalse(DecodeResult.cancelled().hasMultiple());
+    }
+
+    private static Barcode barcode(String raw, String display, Rect box) {
+        BarcodeSource source = (BarcodeSource) Proxy.newProxyInstance(
+                BarcodeSource.class.getClassLoader(), new Class<?>[]{BarcodeSource.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getRawValue" -> raw;
+                    case "getDisplayValue" -> display;
+                    case "getBoundingBox" -> box;
+                    case "getFormat" -> Barcode.FORMAT_QR_CODE;
+                    case "getValueType" -> Barcode.TYPE_TEXT;
+                    default -> null;
+                });
+        return new Barcode(source);
+    }
+
+    @Test public void uriUsesAllMlKitValuesWhileLiveCameraUsesBestBox() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        MlKitContext.initializeIfNeeded(context, List.of(new CommonComponentRegistrar(), new VisionCommonRegistrar()));
+        Uri uri = registerPng(context);
+        List<Barcode> codes = List.of(
+                barcode(" first ", "ignored", new Rect(0, 0, 10, 10)),
+                barcode("  ", "second", new Rect(40, 40, 60, 60)),
+                barcode(null, "first", null),
+                barcode(null, " ", null));
+        assertEquals("second", BarcodeSelector.selectBest(codes, 100, 100));
+        TaskCompletionSource<List<Barcode>> task = new TaskCompletionSource<>();
+        task.setResult(codes);
+        AtomicInteger calls = new AtomicInteger();
+        BarcodeScanner scanner = (BarcodeScanner) Proxy.newProxyInstance(
+                BarcodeScanner.class.getClassLoader(), new Class<?>[]{BarcodeScanner.class},
+                (proxy, method, args) -> {
+                    assertEquals("process", method.getName());
+                    calls.incrementAndGet();
+                    return task.getTask();
+                });
+        FutureTask<DecodeResult> decode = new FutureTask<>(() -> decodeUri(context, uri, scanner, () -> false));
+        new Thread(decode).start();
+        assertEquals(DecodeResult.foundAll(List.of("first", "second")), decode.get(10, TimeUnit.SECONDS));
+        assertEquals(1, calls.get());
     }
 }

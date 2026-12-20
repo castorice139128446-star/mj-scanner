@@ -36,6 +36,7 @@ import android.view.animation.LinearInterpolator;
 import android.widget.*;
 import androidx.activity.ComponentActivity;
 import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.PickVisualMediaRequest;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.camera.core.*;
 import androidx.camera.core.Camera;
@@ -88,6 +89,7 @@ public final class MainActivity extends ComponentActivity {
 
     private static final String DEFAULT_FOCUS_HINT = "自动对焦 · 轻点对焦 · 双击缩放";
     private static final String DARK_FOCUS_HINT = "光线较暗，可点右下角开灯";
+    private static final String FEEDBACK_URL = "https://laodakebiao.top/apps/mj-scanner/#askForm";
     private static final String UPDATE_PREFS = "mj_updates";
     private static final String KEY_IGNORED_VERSION = "ignored_version_code";
     private static final String KEY_INSTALL_PERMISSION_UPDATE = "install_permission_update";
@@ -117,7 +119,7 @@ public final class MainActivity extends ComponentActivity {
     private View statusDot;
     private IconButton cameraButton;
     private DockTile recordsTile, torchTile;
-    private LinearLayout recovery, ujingChip;
+    private LinearLayout pinnedBar, quickTagBar, ujingBusyBar, recovery, ujingChip;
     private TextView ujingChipText;
     private View ujingChipDot;
     private LinearLayout updateBadge;
@@ -132,7 +134,8 @@ public final class MainActivity extends ComponentActivity {
     private UjingAuthStore ujingAuth;
     private ScanRecordStore recordStore;
     private SharedPreferences updatePrefs;
-    private AlertDialog ujingDialog, otherQrDialog, renameDialog, deleteRecordDialog, clearRecordsDialog;
+    private AlertDialog ujingDialog, otherQrDialog, multiQrDialog, renameDialog, deleteRecordDialog,
+        clearRecordsDialog, qrShareDialog, feedbackDialog;
     private RecordsSheet recordsSheet;
     private UpdateDownloadDialog updateDialog;
     private UjingLoginForm ujingForm;
@@ -144,12 +147,15 @@ public final class MainActivity extends ComponentActivity {
     private volatile boolean torch;
     private boolean starting, returningFromTarget, askedPermission;
     private volatile int photoGeneration;
+    private String pendingQuickTagRecordId;
+    private String pendingShortcutId;
+    private int statusRevision;
     private boolean ignoreTapForScale;
     private boolean focusHintBusy;
     private int focusGeneration;
     private int bottomSystemInset;
-    private int currentVersionCode = 21;
-    private String currentVersionName = "1.2.1";
+    private int currentVersionCode = 22;
+    private String currentVersionName = "1.3.0";
 
     private final ActivityResultLauncher<Intent> installPermissionLauncher = registerForActivityResult(
         new ActivityResultContracts.StartActivityForResult(), ignored -> {
@@ -172,7 +178,16 @@ public final class MainActivity extends ComponentActivity {
     private final ActivityResultLauncher<String[]> photo = registerForActivityResult(
         new ActivityResultContracts.OpenDocument(), uri -> {
             if (uri == null) {
-                paused = false;
+                resumeScanning();
+                return;
+            }
+            scanPhoto(uri, "图片无法读取，请换一张照片");
+        });
+
+    private final ActivityResultLauncher<PickVisualMediaRequest> visualMedia = registerForActivityResult(
+        new ActivityResultContracts.PickVisualMedia(), uri -> {
+            if (uri == null) {
+                resumeScanning();
                 return;
             }
             scanPhoto(uri, "图片无法读取，请换一张照片");
@@ -208,37 +223,71 @@ public final class MainActivity extends ComponentActivity {
                 if (updateDialog != null) updateDialog.showPermissionPrompt();
             }
         }
-        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+        boolean handledDirectLaunch = state == null && handleLaunchIntent(getIntent());
+        if (!handledDirectLaunch && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera();
         }
-        if (state == null) handleIncomingShare(getIntent());
-        checkForUpdates(false);
+        DeviceShortcutManager.syncDynamicShortcuts(this, recordStore);
+        if (!handledDirectLaunch) checkForUpdates(false);
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleIncomingShare(intent);
+        handleLaunchIntent(intent);
     }
 
-    private void handleIncomingShare(Intent intent) {
-        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
-        String type = intent.getType();
-        if (type == null || !type.startsWith("image/")) return;
-        Uri uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri.class);
-        if (uri == null && intent.getClipData() != null && intent.getClipData().getItemCount() > 0) {
-            uri = intent.getClipData().getItemAt(0).getUri();
+    private boolean handleLaunchIntent(Intent intent) {
+        if (intent == null) return false;
+        String action = intent.getAction();
+        if (DeviceShortcutManager.ACTION_LAUNCH_RECORD.equals(action)) {
+            String shortcutId = intent.getStringExtra(DeviceShortcutManager.EXTRA_SHORTCUT_ID);
+            intent.setAction(Intent.ACTION_MAIN);
+            intent.removeExtra(DeviceShortcutManager.EXTRA_SHORTCUT_ID);
+            if (shortcutId == null || shortcutId.isEmpty()) return false;
+            prepareDirectLaunch();
+            // onNewIntent is followed by onResume. Route there so that the initial
+            // resume isn't mistaken for a return from the target app.
+            pendingShortcutId = shortcutId;
+            return true;
         }
-        // Consume once so configuration changes never re-trigger the same shared image.
-        intent.setAction(Intent.ACTION_MAIN);
-        intent.removeExtra(Intent.EXTRA_STREAM);
-        intent.setClipData(null);
-        if (uri == null) return;
-        dismissBlockingDialogs();
+        if (Intent.ACTION_SEND.equals(action)) {
+            String type = intent.getType();
+            if (type == null || !type.startsWith("image/")) return false;
+            Uri uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri.class);
+            if (uri == null && intent.getClipData() != null && intent.getClipData().getItemCount() > 0) {
+                uri = intent.getClipData().getItemAt(0).getUri();
+            }
+            // Consume once so configuration changes never re-trigger the same shared image.
+            intent.setAction(Intent.ACTION_MAIN);
+            intent.removeExtra(Intent.EXTRA_STREAM);
+            intent.setClipData(null);
+            if (uri == null) return false;
+            prepareDirectLaunch();
+            scanPhoto(uri, "分享的图片无法读取，请重试");
+            return true;
+        }
+        return false;
+    }
+
+    private void prepareDirectLaunch() {
+        ++photoGeneration;
+        paused = true;
+        pendingShortcutId = null;
+        pendingQuickTagRecordId = null;
         returningFromTarget = false;
         returnNotice = null;
-        scanPhoto(uri, "分享的图片无法读取，请重试");
+        recoveryCode = null;
+        recoveryRaw = null;
+        recovery.setVisibility(View.GONE);
+        hideInlineBanners();
+        dismissBlockingDialogs();
+        if (updateDialog != null) {
+            updateDialog.cancelDownload();
+            updateDialog.dialog.dismiss();
+            updateDialog = null;
+        }
     }
 
     private void dismissBlockingDialogs() {
@@ -247,13 +296,37 @@ public final class MainActivity extends ComponentActivity {
         recordsSheet = null;
         if (otherQrDialog != null) otherQrDialog.dismiss();
         otherQrDialog = null;
+        if (multiQrDialog != null) multiQrDialog.dismiss();
+        multiQrDialog = null;
         if (ujingDialog != null) ujingDialog.dismiss();
         ujingDialog = null;
         if (ujingForm != null) ujingForm.cancelTimer();
         ujingForm = null;
         if (renameDialog != null) renameDialog.dismiss();
+        renameDialog = null;
         if (deleteRecordDialog != null) deleteRecordDialog.dismiss();
         if (clearRecordsDialog != null) clearRecordsDialog.dismiss();
+        if (qrShareDialog != null) qrShareDialog.dismiss();
+        qrShareDialog = null;
+        if (feedbackDialog != null) feedbackDialog.dismiss();
+        feedbackDialog = null;
+    }
+
+    private void resumeScanning() {
+        paused = false;
+        ensureCameraStarted();
+    }
+
+    private void ensureCameraStarted() {
+        if (isDestroyed() || isFinishing() || camera != null || starting || preview == null) return;
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            startCamera();
+        }
+    }
+
+    private boolean hasBlockingModal() {
+        return ujingDialog != null || otherQrDialog != null || multiQrDialog != null
+            || recordsSheet != null || renameDialog != null || updateDialog != null || feedbackDialog != null;
     }
 
     private void loadPackageVersion() {
@@ -445,6 +518,35 @@ public final class MainActivity extends ComponentActivity {
         providers.addView(ujingChip, chipMargins());
         updateUjingChip();
 
+        // 置顶设备快捷直达条（最多 3 台，有置顶时自动显示）
+        pinnedBar = new LinearLayout(this);
+        pinnedBar.setOrientation(LinearLayout.HORIZONTAL);
+        pinnedBar.setGravity(Gravity.CENTER);
+        pinnedBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams pinBarLp = new LinearLayout.LayoutParams(-1, -2);
+        pinBarLp.bottomMargin = dp(10);
+        card.addView(pinnedBar, pinBarLp);
+
+        // 首次扫码返回后的轻提示条（命名 / 置顶，可随时忽略）
+        quickTagBar = new LinearLayout(this);
+        quickTagBar.setOrientation(LinearLayout.HORIZONTAL);
+        quickTagBar.setGravity(Gravity.CENTER_VERTICAL);
+        quickTagBar.setPadding(dp(11), dp(8), dp(8), dp(8));
+        quickTagBar.setBackground(shape(SURFACE_WELL, 14, 0x553B7CF6));
+        quickTagBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams qtLp = new LinearLayout.LayoutParams(-1, -2);
+        qtLp.bottomMargin = dp(10);
+        card.addView(quickTagBar, qtLp);
+
+        // U净忙碌时「重新查询 / 试试隔壁洗衣机」快捷条
+        ujingBusyBar = new LinearLayout(this);
+        ujingBusyBar.setOrientation(LinearLayout.HORIZONTAL);
+        ujingBusyBar.setGravity(Gravity.CENTER);
+        ujingBusyBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams ubLp = new LinearLayout.LayoutParams(-1, -2);
+        ubLp.bottomMargin = dp(10);
+        card.addView(ujingBusyBar, ubLp);
+
         recovery = new LinearLayout(this);
         recovery.setVisibility(View.GONE);
         LinearLayout.LayoutParams recLp = new LinearLayout.LayoutParams(-1, -2);
@@ -461,36 +563,44 @@ public final class MainActivity extends ComponentActivity {
             if (recoveryCode != null) openOfficial(recoveryCode);
         });
 
-        // 底部三格高颜值操作砖（设备记录 · 相册识图 · 手电筒）
+        // 底部四格高颜值操作砖（设备记录 · 相册识图 · 粘贴识别 · 手电筒）
         LinearLayout actions = new LinearLayout(this);
         card.addView(actions, new LinearLayout.LayoutParams(-1, -2));
 
         recordsTile = new DockTile("设备记录", R.drawable.ic_history, ACCENT_LIGHT, secondaryTileBg());
         DockTile albumTile = new DockTile("相册识图", R.drawable.ic_photo, ACCENT_LIGHT, secondaryTileBg());
+        DockTile pasteTile = new DockTile("粘贴识别", R.drawable.ic_paste, ACCENT_LIGHT, secondaryTileBg());
         torchTile = new DockTile("手电筒", R.drawable.ic_flash, ACCENT_LIGHT, secondaryTileBg());
-        addAction(actions, recordsTile, 62);
-        addAction(actions, albumTile, 62);
-        addAction(actions, torchTile, 62);
+        addDockTile(actions, recordsTile);
+        addDockTile(actions, albumTile);
+        addDockTile(actions, pasteTile);
+        addDockTile(actions, torchTile);
 
         recordsTile.setOnClickListener(v -> showRecordsSheet());
-        refreshRecordsBadge();
+        refreshRecordsUi(false);
 
-        albumTile.setOnClickListener(v -> {
-            if (!paused) {
-                paused = true;
-                photo.launch(new String[]{"image/*"});
-            }
-        });
+        albumTile.setOnClickListener(v -> launchGalleryPicker());
+        pasteTile.setOnClickListener(v -> scanClipboard());
         torchTile.setEnabled(false);
         torchTile.setAlpha(0.45f);
         torchTile.setOnClickListener(v -> toggleTorch());
 
-        // 底部隐私提示条
-        TextView privacy = text("本机离线识别  ·  记录仅保存在本机", 11, MUTED);
-        privacy.setGravity(Gravity.CENTER);
-        privacy.setPadding(0, dp(13), 0, dp(13));
-        privacy.setBackground(null);
-        safe.addView(privacy, new LinearLayout.LayoutParams(-1, -2));
+        // 底部隐私提示条 + 反馈建议入口
+        LinearLayout footerRow = new LinearLayout(this);
+        footerRow.setOrientation(LinearLayout.HORIZONTAL);
+        footerRow.setGravity(Gravity.CENTER);
+        footerRow.setPadding(dp(12), dp(11), dp(12), dp(11));
+        TextView privacy = text("本机离线识别  ·  记录仅存本机  ·  ", 11, MUTED);
+        footerRow.addView(privacy);
+        TextView feedbackBtn = text("反馈建议 ›", 11, ACCENT_LIGHT);
+        feedbackBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        feedbackBtn.setPadding(dp(4), dp(4), dp(4), dp(4));
+        feedbackBtn.setClickable(true);
+        feedbackBtn.setFocusable(true);
+        feedbackBtn.setContentDescription("反馈新设备码或提出改进建议");
+        feedbackBtn.setOnClickListener(v -> showFeedbackDialog());
+        footerRow.addView(feedbackBtn);
+        safe.addView(footerRow, new LinearLayout.LayoutParams(-1, -2));
 
         focusView = new FocusView(this);
         root.addView(focusView, new FrameLayout.LayoutParams(-1, -1));
@@ -546,7 +656,7 @@ public final class MainActivity extends ComponentActivity {
             startActivity(intent);
         } catch (ActivityNotFoundException | SecurityException ex) {
             returningFromTarget = false;
-            paused = false;
+            resumeScanning();
             setStatus("无法打开胖乖生活，请检查安装状态", Tone.WARN);
         }
     }
@@ -564,14 +674,221 @@ public final class MainActivity extends ComponentActivity {
             if (launch != null && tryStartScannerRoute(launch)) return;
         }
         returningFromTarget = false;
-        paused = false;
+        resumeScanning();
         setStatus("未安装智慧笑联，请检查安装状态", Tone.WARN);
     }
 
-    private void refreshRecordsBadge() {
-        if (recordsTile == null || recordStore == null) return;
-        int total = recordStore.count();
-        recordsTile.setBadgeCount(total);
+    private void refreshRecordsUi(boolean syncShortcuts) {
+        if (recordStore == null) return;
+        if (recordsTile != null) recordsTile.setBadgeCount(recordStore.count());
+        rebuildPinnedBar();
+        if (syncShortcuts) DeviceShortcutManager.syncDynamicShortcuts(this, recordStore);
+    }
+
+    private void rebuildPinnedBar() {
+        if (pinnedBar == null || recordStore == null) return;
+        List<ScanRecordStore.ScanRecord> pinned = recordStore.listPinned();
+        pinnedBar.removeAllViews();
+        if (pinned.isEmpty()) {
+            pinnedBar.setVisibility(View.GONE);
+            return;
+        }
+        pinnedBar.setVisibility(View.VISIBLE);
+        for (int i = 0; i < pinned.size(); i++) {
+            ScanRecordStore.ScanRecord record = pinned.get(i);
+            LinearLayout pill = new LinearLayout(this);
+            pill.setOrientation(LinearLayout.HORIZONTAL);
+            pill.setGravity(Gravity.CENTER);
+            pill.setClickable(true);
+            pill.setFocusable(true);
+            pill.setPadding(dp(9), dp(7), dp(10), dp(7));
+            pill.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x38FBBF24),
+                shape(0xFF172542, 13, 0x66F59E0B),
+                shape(Color.WHITE, 13, 0)));
+            pill.setContentDescription("直达置顶设备 " + record.displayName());
+
+            View dot = dotView(6, categoryColor(record.category()));
+            LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(dp(6), dp(6));
+            dLp.rightMargin = dp(5);
+            pill.addView(dot, dLp);
+
+            TextView label = text(record.displayName(), 11.5f, FG);
+            label.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            label.setSingleLine(true);
+            label.setEllipsize(TextUtils.TruncateAt.END);
+            pill.addView(label);
+
+            pill.setOnClickListener(v -> {
+                if (!paused) dispatchScannedRaw(record.rawCode(), false);
+            });
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(0, -2, 1f);
+            pLp.setMargins(dp(3), 0, dp(3), 0);
+            pinnedBar.addView(pill, pLp);
+        }
+    }
+
+    private void launchGalleryPicker() {
+        if (paused) return;
+        paused = true;
+        try {
+            visualMedia.launch(new PickVisualMediaRequest.Builder()
+                .setMediaType(ActivityResultContracts.PickVisualMedia.ImageOnly.INSTANCE)
+                .build());
+        } catch (ActivityNotFoundException | SecurityException ex) {
+            try {
+                photo.launch(new String[]{"image/*"});
+            } catch (ActivityNotFoundException | SecurityException fallbackEx) {
+                resumeScanning();
+                setStatus("未能打开系统相册", Tone.WARN);
+            }
+        }
+    }
+
+    private void scanClipboard() {
+        if (paused) return;
+        ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (clipboard == null || !clipboard.hasPrimaryClip()) {
+            setStatus("剪贴板里还没有链接或二维码内容", Tone.WARN);
+            return;
+        }
+        ClipData clip = clipboard.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) {
+            setStatus("剪贴板里还没有链接或二维码内容", Tone.WARN);
+            return;
+        }
+        // Never open a clipboard content provider on the UI thread.
+        ClipData.Item item = clip.getItemAt(0);
+        CharSequence rawSeq = item.getText();
+        if (rawSeq == null && item.getUri() != null && DeviceIntents.isWebUrl(item.getUri().toString())) {
+            rawSeq = item.getUri().toString();
+        }
+        String text = rawSeq == null ? "" : rawSeq.toString().trim();
+        if (text.isEmpty()) {
+            setStatus("剪贴板里还没有链接或二维码内容", Tone.WARN);
+            return;
+        }
+        if (text.length() > 2048) {
+            setStatus("剪贴板内容过长，无法作为二维码识别", Tone.WARN);
+            return;
+        }
+        setStatus("已读取剪贴板内容", Tone.OK);
+        handleCode(text);
+    }
+
+    private void hideInlineBanners() {
+        if (quickTagBar != null) quickTagBar.setVisibility(View.GONE);
+        if (ujingBusyBar != null) ujingBusyBar.setVisibility(View.GONE);
+    }
+
+    private void showQuickTagPrompt(ScanRecordStore.ScanRecord record) {
+        if (quickTagBar == null || record == null) return;
+        quickTagBar.removeAllViews();
+        quickTagBar.setVisibility(View.VISIBLE);
+
+        TextView msg = text("已保存 " + record.displayName(), 11.5f, FG_2);
+        msg.setSingleLine(true);
+        msg.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        mLp.rightMargin = dp(6);
+        quickTagBar.addView(msg, mLp);
+
+        TextView nameBtn = text("命名", 11.5f, ACCENT_LIGHT);
+        nameBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        nameBtn.setPadding(dp(9), dp(5), dp(9), dp(5));
+        nameBtn.setBackground(ripplePill(ACCENT_SOFT, 0x663B7CF6));
+        nameBtn.setOnClickListener(v -> {
+            quickTagBar.setVisibility(View.GONE);
+            ScanRecordStore.ScanRecord latest = recordStore.findById(record.id());
+            if (latest != null) {
+                showRenameRecordDialog(latest, null);
+            }
+        });
+        quickTagBar.addView(nameBtn);
+
+        TextView pinBtn = text(record.pinned() ? "已置顶" : "置顶", 11.5f, AMBER_BRIGHT);
+        pinBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        pinBtn.setPadding(dp(9), dp(5), dp(9), dp(5));
+        pinBtn.setBackground(ripplePill(0xFF282218, 0x66F59E0B));
+        pinBtn.setOnClickListener(v -> {
+            quickTagBar.setVisibility(View.GONE);
+            toggleRecordPin(record, null);
+        });
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(-2, -2);
+        pLp.leftMargin = dp(5);
+        quickTagBar.addView(pinBtn, pLp);
+
+        TextView dismissBtn = text("✕", 11.5f, MUTED);
+        dismissBtn.setGravity(Gravity.CENTER);
+        dismissBtn.setPadding(dp(7), dp(5), dp(7), dp(5));
+        dismissBtn.setContentDescription("关闭提示");
+        dismissBtn.setOnClickListener(v -> quickTagBar.setVisibility(View.GONE));
+        LinearLayout.LayoutParams xLp = new LinearLayout.LayoutParams(-2, -2);
+        xLp.leftMargin = dp(2);
+        quickTagBar.addView(dismissBtn, xLp);
+    }
+
+    private void showUjingBusyAlternatives(DeviceCode currentCode, String currentRaw) {
+        if (ujingBusyBar == null) return;
+        ujingBusyBar.removeAllViews();
+        List<ScanRecordStore.ScanRecord> others = recordStore.listOtherUjing(currentRaw, 2);
+
+        Button requery = tintedButton("重新查询", SURFACE_ELEVATED, FG, LINE_STRONG);
+        requery.setTextSize(12);
+        requery.setPadding(dp(10), 0, dp(10), 0);
+        requery.setOnClickListener(v -> {
+            if (!paused) openDevice(currentCode, currentRaw);
+        });
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        rLp.setMargins(dp(3), 0, dp(3), 0);
+        ujingBusyBar.addView(requery, rLp);
+
+        for (ScanRecordStore.ScanRecord alt : others) {
+            Button tryAlt = tintedButton("试试 " + briefMessage(alt.displayName(), 7),
+                0xFF122C2A, 0xFF6EE7B7, 0x6610B981);
+            tryAlt.setTextSize(12);
+            tryAlt.setSingleLine(true);
+            tryAlt.setEllipsize(TextUtils.TruncateAt.END);
+            tryAlt.setPadding(dp(10), 0, dp(10), 0);
+            tryAlt.setOnClickListener(v -> {
+                if (!paused) dispatchScannedRaw(alt.rawCode(), false);
+            });
+            LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+            aLp.setMargins(dp(3), 0, dp(3), 0);
+            ujingBusyBar.addView(tryAlt, aLp);
+        }
+        ujingBusyBar.setVisibility(View.VISIBLE);
+    }
+
+    private void toggleRecordPin(ScanRecordStore.ScanRecord record, Runnable onChanged) {
+        if (record == null) return;
+        ScanRecordStore.PinResult res = recordStore.togglePin(record.id());
+        if (res.status() == ScanRecordStore.PinStatus.LIMIT_REACHED) {
+            Toast.makeText(this, "最多可置顶 3 台设备，请先取消其他置顶", Toast.LENGTH_SHORT).show();
+            setStatus("最多可置顶 3 台设备", Tone.WARN);
+            return;
+        }
+        if (res.status() == ScanRecordStore.PinStatus.PINNED) {
+            setStatus("已置顶 " + res.record().displayName() + "，可在首页一键直达", Tone.OK);
+        } else if (res.status() == ScanRecordStore.PinStatus.UNPINNED) {
+            setStatus("已取消置顶", Tone.IDLE);
+        }
+        refreshRecordsUi(true);
+        if (onChanged != null) onChanged.run();
+    }
+
+    private void pinRecordToHomeScreen(ScanRecordStore.ScanRecord record) {
+        if (record == null) return;
+        DeviceShortcutManager.PinRequestStatus status =
+            DeviceShortcutManager.requestPinShortcut(this, recordStore, record);
+        switch (status) {
+            case REQUESTED -> Toast.makeText(this,
+                "已请求添加到桌面；如未出现，请在系统设置中允许创建桌面快捷方式", Toast.LENGTH_LONG).show();
+            case UNSUPPORTED -> Toast.makeText(this,
+                "当前桌面不支持添加图标，可长按应用图标直达常用设备", Toast.LENGTH_LONG).show();
+            case FAILED -> Toast.makeText(this,
+                "未能创建桌面快捷方式，请重试", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private View dotView(int sizeDp, int color) {
@@ -582,6 +899,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void setStatus(String message, Tone tone) {
+        statusRevision++;
         status.setText(message);
         int dotColor = switch (tone) {
             case IDLE -> ACCENT_GLOW;
@@ -665,9 +983,7 @@ public final class MainActivity extends ComponentActivity {
                     pendingUpdate = result;
                     refreshUpdateBadge(false);
                     int ignoredVersion = updatePrefs.getInt(KEY_IGNORED_VERSION, 0);
-                    boolean canPopup = foreground && !paused
-                        && ujingDialog == null && otherQrDialog == null
-                        && recordsSheet == null && updateDialog == null;
+                    boolean canPopup = foreground && !paused && !hasBlockingModal();
                     if (canPopup && (userInitiated || result.latestVersionCode() != ignoredVersion)) {
                         showUpdateDialog(result);
                     }
@@ -803,7 +1119,7 @@ public final class MainActivity extends ComponentActivity {
                 cancelDownload();
                 if (updateDialog != this) return;
                 updateDialog = null;
-                if (!returningFromTarget) paused = false;
+                if (!returningFromTarget) resumeScanning();
             });
         }
 
@@ -1143,7 +1459,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void showUjingLogin() {
-        if (paused || otherQrDialog != null || updateDialog != null || recordsSheet != null) return;
+        if (paused || hasBlockingModal()) return;
         paused = true;
 
         LinearLayout content = dialogContainer();
@@ -1212,7 +1528,7 @@ public final class MainActivity extends ComponentActivity {
             if (ujingForm != null) ujingForm.cancelTimer();
             ujingForm = null;
             ujingDialog = null;
-            paused = false;
+            resumeScanning();
         });
         dialog.show();
         Window window = dialog.getWindow();
@@ -1420,6 +1736,7 @@ public final class MainActivity extends ComponentActivity {
         if (starting || camera != null || isDestroyed()) return;
         starting = true;
         setStatus("正在连接相机…", Tone.ACCENT);
+        int connectingRevision = statusRevision;
         ListenableFuture<ProcessCameraProvider> future = ProcessCameraProvider.getInstance(this);
         future.addListener(() -> {
             if (isDestroyed()) return;
@@ -1449,10 +1766,12 @@ public final class MainActivity extends ComponentActivity {
                 });
                 focusHintBusy = false;
                 applyIdleFocusHint();
-                if (!paused && recovery.getVisibility() != View.VISIBLE) setStatus("对准二维码开始识别", Tone.IDLE);
+                if (!paused && connectingRevision == statusRevision && recovery.getVisibility() != View.VISIBLE) {
+                    setStatus("对准二维码开始识别", Tone.IDLE);
+                }
             } catch (Exception ex) {
                 camera = null;
-                setStatus("相机暂不可用，可以从相册识别", Tone.WARN);
+                if (connectingRevision == statusRevision) setStatus("相机暂不可用，可以从相册识别", Tone.WARN);
                 cameraButton.setVisibility(View.VISIBLE);
                 cameraButton.setLabel("重试开启相机");
             } finally {
@@ -1589,11 +1908,14 @@ public final class MainActivity extends ComponentActivity {
                 }
             }
         }
+        int rotation = proxy.getImageInfo().getRotationDegrees();
+        int uprightW = (rotation == 90 || rotation == 270) ? mediaImage.getHeight() : mediaImage.getWidth();
+        int uprightH = (rotation == 90 || rotation == 270) ? mediaImage.getWidth() : mediaImage.getHeight();
         try {
-            scanner.process(InputImage.fromMediaImage(mediaImage, proxy.getImageInfo().getRotationDegrees()))
+            scanner.process(InputImage.fromMediaImage(mediaImage, rotation))
                 .addOnSuccessListener(codes -> {
                     if (!paused && foreground && !isDestroyed()) {
-                        String raw = firstCode(codes);
+                        String raw = BarcodeSelector.selectBest(codes, uprightW, uprightH);
                         if (gate.observe(raw, SystemClock.elapsedRealtime())) handleCode(raw);
                     }
                 })
@@ -1612,6 +1934,7 @@ public final class MainActivity extends ComponentActivity {
         paused = true;
         recoveryCode = null;
         recovery.setVisibility(View.GONE);
+        hideInlineBanners();
         setStatus("正在识别图片…", Tone.ACCENT);
         photoExecutor.execute(() -> {
             PhotoQrDecoder.DecodeResult result = PhotoQrDecoder.decodeUri(
@@ -1620,30 +1943,25 @@ public final class MainActivity extends ComponentActivity {
             runOnUiThread(() -> {
                 if (isDestroyed() || isFinishing() || generation != photoGeneration) return;
                 if (result.status() == PhotoQrDecoder.Status.CANCELLED) {
-                    paused = false;
+                    resumeScanning();
                     setStatus("已取消图片识别", Tone.IDLE);
                 } else if (result.status() == PhotoQrDecoder.Status.FOUND) {
-                    setStatus("已识别图片中的二维码", Tone.OK);
-                    handleCode(result.rawValue());
+                    if (result.hasMultiple()) {
+                        setStatus("识别到 " + result.rawValues().size() + " 个二维码，请选择", Tone.OK);
+                        showMultiQrPicker(result.rawValues());
+                    } else {
+                        setStatus("已识别图片中的二维码", Tone.OK);
+                        handleCode(result.rawValue());
+                    }
                 } else if (result.status() == PhotoQrDecoder.Status.UNREADABLE) {
-                    paused = false;
+                    resumeScanning();
                     setStatus(readError, Tone.WARN);
                 } else {
-                    paused = false;
+                    resumeScanning();
                     setStatus("未识别到二维码，可裁剪放大二维码区域后再试", Tone.WARN);
                 }
             });
         });
-    }
-
-    private static String firstCode(List<Barcode> codes) {
-        for (Barcode code : codes) {
-            String raw = code.getRawValue();
-            if (raw != null && !raw.isEmpty()) return raw;
-            String display = code.getDisplayValue();
-            if (display != null && !display.isEmpty()) return display;
-        }
-        return null;
     }
 
     private void handleCode(String raw) {
@@ -1662,6 +1980,7 @@ public final class MainActivity extends ComponentActivity {
     private void dispatchScannedRaw(String raw, boolean fromLiveScan) {
         paused = true;
         recovery.setVisibility(View.GONE);
+        hideInlineBanners();
         recoveryCode = null;
         recoveryRaw = null;
         DeviceCode code;
@@ -1670,18 +1989,25 @@ public final class MainActivity extends ComponentActivity {
         } catch (IllegalArgumentException ex) {
             String trimmed = raw == null ? "" : raw.trim();
             if (trimmed.isEmpty() || trimmed.length() > 2048) {
-                paused = false;
+                resumeScanning();
                 setStatus(ex.getMessage(), Tone.WARN);
             } else {
-                recordStore.recordScan(trimmed);
-                refreshRecordsBadge();
+                // 隐私保护：外部二维码不再默认自动入库，仅从已有记录启动时刷新使用次数
+                if (!fromLiveScan && recordStore.findByRaw(trimmed) != null) {
+                    recordStore.recordScan(trimmed);
+                    refreshRecordsUi(true);
+                }
                 triggerScanHaptic(fromLiveScan);
                 showOtherQrChooser(trimmed);
             }
             return;
         }
-        recordStore.recordScan(raw);
-        refreshRecordsBadge();
+        pendingQuickTagRecordId = null;
+        ScanRecordStore.RecordOutcome outcome = recordStore.recordScanWithOutcome(raw);
+        refreshRecordsUi(true);
+        if (fromLiveScan && outcome != null && outcome.newlyCreated() && !outcome.record().hasCustomName()) {
+            pendingQuickTagRecordId = outcome.record().id();
+        }
         triggerScanHaptic(fromLiveScan);
         openDevice(code, raw);
     }
@@ -1746,7 +2072,7 @@ public final class MainActivity extends ComponentActivity {
             if (clipboard != null) {
                 clipboard.setPrimaryClip(ClipData.newPlainText("mj扫码器二维码内容", raw));
                 otherQrDialog = null;
-                paused = false;
+                resumeScanning();
                 setStatus("已复制二维码内容", Tone.OK);
                 dialog.dismiss();
             } else {
@@ -1761,6 +2087,34 @@ public final class MainActivity extends ComponentActivity {
                 "正在打开浏览器…", "未能打开浏览器，请检查安装状态"));
         }
 
+        // 手动收藏到记录（外部码默认不自动保存，避免敏感内容与一次性码污染记录）
+        boolean alreadySaved = recordStore.findByRaw(raw) != null;
+        LinearLayout saveRow = new LinearLayout(this);
+        LinearLayout.LayoutParams saveLp = new LinearLayout.LayoutParams(-1, -2);
+        saveLp.topMargin = dp(6);
+        content.addView(saveRow, saveLp);
+        IconButton bookmarkBtn = new IconButton(
+            alreadySaved ? "已收藏到设备记录" : "收藏到设备记录",
+            R.drawable.ic_bookmark,
+            alreadySaved ? 0xFF6EE7B7 : AMBER_BRIGHT,
+            secondaryButtonBg());
+        addAction(saveRow, bookmarkBtn, 44);
+        bookmarkBtn.setOnClickListener(v -> {
+            if (recordStore.findByRaw(raw) != null) {
+                Toast.makeText(this, "这条二维码已经在设备记录里了", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            recordStore.recordScan(raw);
+            if (recordStore.findByRaw(raw) == null) {
+                Toast.makeText(this, "记录已满，请先删除一条记录再收藏", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            refreshRecordsUi(true);
+            bookmarkBtn.setLabel("已收藏到设备记录");
+            bookmarkBtn.setIconTint(0xFF6EE7B7);
+            setStatus("已收藏到设备记录", Tone.OK);
+        });
+
         LinearLayout cancelRow = new LinearLayout(this);
         LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(-1, -2);
         cancelLp.topMargin = dp(6);
@@ -1773,8 +2127,104 @@ public final class MainActivity extends ComponentActivity {
             if (otherQrDialog != dialog) return;
             otherQrDialog = null;
             if (!returningFromTarget) {
-                paused = false;
+                resumeScanning();
                 setStatus("移开二维码后，可继续扫描", Tone.IDLE);
+            }
+        });
+        dialog.show();
+        content.requestFocus();
+    }
+
+    private void showMultiQrPicker(List<String> rawValues) {
+        if (multiQrDialog != null) multiQrDialog.dismiss();
+        paused = true;
+
+        LinearLayout content = dialogContainer();
+        content.addView(dialogPill("多码识别", ACCENT_SOFT, ACCENT_LIGHT, 0x553B7CF6));
+
+        TextView title = text("检测到 " + rawValues.size() + " 个二维码", 20, FG);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(10), 0, dp(4));
+        content.addView(title);
+        addDialogText(content, "图片中包含多个二维码，点选你要识别的一个：", MUTED);
+
+        AlertDialog dialog = createStyledDialog(content, 0x773B7CF6);
+        multiQrDialog = dialog;
+
+        for (int i = 0; i < rawValues.size(); i++) {
+            String raw = rawValues.get(i);
+            ScanRecordStore.ScanRecord existing = recordStore.findByRaw(raw);
+            ScanRecordStore.ScanRecord info = existing != null ? existing : ScanRecordStore.buildDraft(raw, 0);
+            if (info == null) continue;
+
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.HORIZONTAL);
+            item.setGravity(Gravity.CENTER_VERTICAL);
+            item.setClickable(true);
+            item.setFocusable(true);
+            item.setPadding(dp(12), dp(11), dp(12), dp(11));
+            item.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x3360A5FA),
+                shape(SURFACE_WELL, 16, LINE_STRONG),
+                shape(Color.WHITE, 16, 0)));
+
+            TextView emblem = text(categoryMonogram(info.category()), 15, categoryColor(info.category()));
+            emblem.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            emblem.setGravity(Gravity.CENTER);
+            emblem.setBackground(shape(categorySoftBg(info.category()), 11, categorySoftStroke(info.category())));
+            emblem.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams emLp = new LinearLayout.LayoutParams(dp(38), dp(38));
+            emLp.rightMargin = dp(10);
+            item.addView(emblem, emLp);
+
+            LinearLayout textCol = new LinearLayout(this);
+            textCol.setOrientation(LinearLayout.VERTICAL);
+            item.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            TextView name = text(info.displayName(), 14.5f, FG);
+            name.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            name.setSingleLine(true);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            textCol.addView(name);
+
+            String sub = info.codeSummary().isEmpty()
+                ? categoryName(info.category())
+                : categoryName(info.category()) + " · " + info.codeSummary();
+            TextView subView = text(sub, 12, MUTED);
+            subView.setSingleLine(true);
+            subView.setEllipsize(TextUtils.TruncateAt.END);
+            subView.setPadding(0, dp(2), 0, 0);
+            textCol.addView(subView);
+
+            TextView arrow = text("›", 18, ACCENT_LIGHT);
+            arrow.setPadding(dp(8), 0, dp(2), 0);
+            item.addView(arrow);
+
+            item.setOnClickListener(v -> {
+                multiQrDialog = null;
+                dialog.dismiss();
+                handleCode(raw);
+            });
+
+            LinearLayout.LayoutParams itemLp = new LinearLayout.LayoutParams(-1, -2);
+            if (i > 0) itemLp.topMargin = dp(8);
+            content.addView(item, itemLp);
+        }
+
+        LinearLayout cancelRow = new LinearLayout(this);
+        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(-1, -2);
+        cancelLp.topMargin = dp(10);
+        content.addView(cancelRow, cancelLp);
+        Button cancel = tintedButton("取消", Color.TRANSPARENT, MUTED, 0);
+        addAction(cancelRow, cancel, 42);
+        cancel.setOnClickListener(v -> dialog.dismiss());
+
+        dialog.setOnDismissListener(ignored -> {
+            if (multiQrDialog != dialog) return;
+            multiQrDialog = null;
+            if (!returningFromTarget && !hasBlockingModal()) {
+                resumeScanning();
+                setStatus("对准二维码开始识别", Tone.IDLE);
             }
         });
         dialog.show();
@@ -1790,7 +2240,7 @@ public final class MainActivity extends ComponentActivity {
         } catch (ActivityNotFoundException | SecurityException | IllegalArgumentException ignored) {
             returningFromTarget = false;
             otherQrDialog = null;
-            paused = false;
+            resumeScanning();
             setStatus(failure, Tone.WARN);
         }
         dialog.dismiss();
@@ -1800,6 +2250,7 @@ public final class MainActivity extends ComponentActivity {
         recoveryCode = code;
         recoveryRaw = raw;
         recovery.setVisibility(View.GONE);
+        hideInlineBanners();
         paused = true;
         if (code.service == DeviceCode.Service.UJING && ujingAuth.isLoggedIn()) {
             setStatus("正在查询 U净设备…", Tone.ACCENT);
@@ -1821,12 +2272,14 @@ public final class MainActivity extends ComponentActivity {
     private void finishUjingLookup(DeviceCode code, UjingResolveResult result) {
         if (isDestroyed() || isFinishing() || recoveryCode != code) return;
         if (result.outcome() == UjingResolveResult.Outcome.STAY_IN_SCANNER) {
-            paused = false;
             returningFromTarget = false;
             returnNotice = null;
+            pendingQuickTagRecordId = null;
             recovery.setVisibility(View.GONE);
             String brief = briefMessage(result.message(), 48);
             setStatus(brief.isEmpty() ? "该设备暂不可使用" : brief, Tone.WARN);
+            showUjingBusyAlternatives(code, recoveryRaw);
+            resumeScanning();
             return;
         }
         if (result.outcome() == UjingResolveResult.Outcome.AUTH_EXPIRED) {
@@ -1834,7 +2287,7 @@ public final class MainActivity extends ComponentActivity {
             updateUjingChip();
         }
         if (!foreground) {
-            paused = false;
+            resumeScanning();
             setStatus(result.outcome() == UjingResolveResult.Outcome.AUTH_EXPIRED
                 ? "U净登录已失效，请重新扫码" : "请重新扫描 U净设备码", Tone.WARN);
             return;
@@ -1882,7 +2335,7 @@ public final class MainActivity extends ComponentActivity {
         if (opened) return;
         returningFromTarget = false;
         returnNotice = null;
-        paused = false;
+        resumeScanning();
         recovery.setVisibility(View.VISIBLE);
         setStatus(switch (code.service) {
             case PANGGUAI -> "未能打开支付宝，请检查安装状态";
@@ -1944,12 +2397,29 @@ public final class MainActivity extends ComponentActivity {
         super.onResume();
         foreground = true;
         finder.setRunning(preview.getPreviewStreamState().getValue() == PreviewView.StreamState.STREAMING);
-        if (returningFromTarget) {
+        if (pendingShortcutId != null) {
+            ScanRecordStore.ScanRecord record = recordStore.findByShortcutId(pendingShortcutId);
+            pendingShortcutId = null;
+            if (record == null) {
+                DeviceShortcutManager.syncDynamicShortcuts(this, recordStore);
+                resumeScanning();
+                setStatus("该设备记录已删除，请重新扫码", Tone.WARN);
+            } else {
+                dispatchScannedRaw(record.rawCode(), false);
+            }
+        } else if (returningFromTarget) {
             returningFromTarget = false;
             paused = false;
             setStatus(returnNotice == null ? "移开二维码后，可继续扫描" : returnNotice,
                 returnNotice == null ? Tone.IDLE : Tone.WARN);
             returnNotice = null;
+            if (pendingQuickTagRecordId != null) {
+                ScanRecordStore.ScanRecord newlySaved = recordStore.findById(pendingQuickTagRecordId);
+                pendingQuickTagRecordId = null;
+                if (newlySaved != null && newlySaved.isCampusDevice() && !newlySaved.hasCustomName()) {
+                    showQuickTagPrompt(newlySaved);
+                }
+            }
             if (camera != null) {
                 ZoomState zoomState = camera.getCameraInfo().getZoomState().getValue();
                 if (zoomState != null) {
@@ -1961,14 +2431,14 @@ public final class MainActivity extends ComponentActivity {
         }
         if (preview != null && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             if (camera == null) {
-                startCamera();
+                if (!paused) startCamera();
             } else {
                 camera.getCameraControl().cancelFocusAndMetering();
                 focusHintBusy = false;
                 applyIdleFocusHint();
             }
         }
-        refreshRecordsBadge();
+        refreshRecordsUi(false);
         if (updateDialog != null) updateDialog.installWhenForeground();
     }
 
@@ -2021,7 +2491,7 @@ public final class MainActivity extends ComponentActivity {
 
     private void showRecordsSheet() {
         if (isDestroyed() || isFinishing() || recordsSheet != null) return;
-        if (paused || otherQrDialog != null || ujingDialog != null || updateDialog != null) return;
+        if (paused || hasBlockingModal()) return;
         paused = true;
         recordsSheet = new RecordsSheet();
         recordsSheet.show();
@@ -2091,7 +2561,7 @@ public final class MainActivity extends ComponentActivity {
             closeBtn.setOnClickListener(v -> dialog.dismiss());
             headerRow.addView(closeBtn, new LinearLayout.LayoutParams(dp(32), dp(32)));
 
-            TextView subtitle = text("点一下卡片直接进入设备，点右侧铅笔可自定义起名", 12, MUTED);
+            TextView subtitle = text("点卡片直接进入 · 点星标置顶到首页与桌面快捷菜单", 12, MUTED);
             subtitle.setPadding(0, dp(5), 0, dp(12));
             sheet.addView(subtitle, new LinearLayout.LayoutParams(-1, -2));
 
@@ -2126,8 +2596,8 @@ public final class MainActivity extends ComponentActivity {
             dialog.setOnDismissListener(ignored -> {
                 if (recordsSheet != this) return;
                 recordsSheet = null;
-                if (!returningFromTarget && otherQrDialog == null && ujingDialog == null && updateDialog == null) {
-                    paused = false;
+                if (!returningFromTarget && !hasBlockingModal()) {
+                    resumeScanning();
                 }
             });
             refresh();
@@ -2175,7 +2645,7 @@ public final class MainActivity extends ComponentActivity {
                     listContainer.addView(card, lp);
                 }
             }
-            refreshRecordsBadge();
+            refreshRecordsUi(false);
         }
 
         private void rebuildFilters(List<ScanRecordStore.ScanRecord> all) {
@@ -2246,33 +2716,37 @@ public final class MainActivity extends ComponentActivity {
             int emblemStroke = categorySoftStroke(record.category());
 
             LinearLayout card = new LinearLayout(MainActivity.this);
-            card.setOrientation(LinearLayout.HORIZONTAL);
-            card.setGravity(Gravity.CENTER_VERTICAL);
-            card.setClickable(true);
-            card.setFocusable(true);
-            card.setPadding(dp(12), dp(12), dp(10), dp(12));
-            card.setBackground(new RippleDrawable(
-                ColorStateList.valueOf(0x3360A5FA),
-                shape(0xFF172440, 18, 0xFF283C63),
-                shape(Color.WHITE, 18, 0)));
-            card.setOnClickListener(v -> launchFromRecord(record));
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackground(shape(0xFF172440, 18, record.pinned() ? 0x77F59E0B : 0xFF283C63));
 
-            // 左侧品牌色标
+            // 上半区：可点击主卡片（直接进入设备）+ 右侧一键星标置顶
+            LinearLayout topArea = new LinearLayout(MainActivity.this);
+            topArea.setOrientation(LinearLayout.HORIZONTAL);
+            topArea.setGravity(Gravity.CENTER_VERTICAL);
+            topArea.setClickable(true);
+            topArea.setFocusable(true);
+            topArea.setPadding(dp(12), dp(11), dp(10), dp(10));
+            topArea.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x3360A5FA),
+                null,
+                shape(Color.WHITE, 18, 0)));
+            topArea.setOnClickListener(v -> launchFromRecord(record));
+            card.addView(topArea, new LinearLayout.LayoutParams(-1, -2));
+
             TextView emblem = text(categoryMonogram(record.category()), 16, brandColor);
             emblem.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             emblem.setGravity(Gravity.CENTER);
             emblem.setBackground(shape(emblemBg, 13, emblemStroke));
             emblem.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            LinearLayout.LayoutParams emLp = new LinearLayout.LayoutParams(dp(42), dp(42));
-            emLp.rightMargin = dp(12);
-            card.addView(emblem, emLp);
+            LinearLayout.LayoutParams emLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+            emLp.rightMargin = dp(11);
+            topArea.addView(emblem, emLp);
 
-            // 中间标题与副标题
             LinearLayout info = new LinearLayout(MainActivity.this);
             info.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0, -2, 1);
+            LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0, -2, 1f);
             infoLp.rightMargin = dp(8);
-            card.addView(info, infoLp);
+            topArea.addView(info, infoLp);
 
             LinearLayout topLine = new LinearLayout(MainActivity.this);
             topLine.setOrientation(LinearLayout.HORIZONTAL);
@@ -2286,13 +2760,22 @@ public final class MainActivity extends ComponentActivity {
             nameView.setEllipsize(TextUtils.TruncateAt.END);
             topLine.addView(nameView, new LinearLayout.LayoutParams(0, -2, 1f));
 
+            if (record.pinned()) {
+                TextView pinTag = text("置顶", 10, AMBER_BRIGHT);
+                pinTag.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                pinTag.setPadding(dp(6), dp(2), dp(6), dp(2));
+                pinTag.setBackground(shape(0x2AF59E0B, 999, 0x66F59E0B));
+                LinearLayout.LayoutParams ptLp = new LinearLayout.LayoutParams(-2, -2);
+                ptLp.leftMargin = dp(6);
+                topLine.addView(pinTag, ptLp);
+            }
             if (record.hasCustomName()) {
                 TextView tag = text(categoryShortName(record.category()), 10, brandColor);
                 tag.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
                 tag.setPadding(dp(6), dp(2), dp(6), dp(2));
                 tag.setBackground(shape(emblemBg, 999, emblemStroke));
                 LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(-2, -2);
-                tagLp.leftMargin = dp(6);
+                tagLp.leftMargin = dp(5);
                 topLine.addView(tag, tagLp);
             }
 
@@ -2305,18 +2788,80 @@ public final class MainActivity extends ComponentActivity {
             metaView.setPadding(0, dp(3), 0, 0);
             info.addView(metaView, new LinearLayout.LayoutParams(-1, -2));
 
-            // 右侧重命名 + 删除快捷图标按钮
-            ImageView editBtn = cardIconAction(R.drawable.ic_edit, ACCENT_LIGHT, "重命名 " + titleText);
-            editBtn.setOnClickListener(v -> showRenameRecordDialog(record, this::refresh));
-            LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(dp(36), dp(36));
-            editLp.rightMargin = dp(6);
-            card.addView(editBtn, editLp);
+            ImageView pinBtn = cardIconAction(
+                record.pinned() ? R.drawable.ic_star_filled : R.drawable.ic_star,
+                record.pinned() ? AMBER_BRIGHT : MUTED,
+                record.pinned() ? "取消置顶 " + titleText : "置顶 " + titleText);
+            if (record.pinned()) {
+                pinBtn.setBackground(new RippleDrawable(
+                    ColorStateList.valueOf(0x38FBBF24),
+                    shape(0xFF282218, 11, 0x66F59E0B),
+                    shape(Color.WHITE, 11, 0)));
+            }
+            pinBtn.setOnClickListener(v -> toggleRecordPin(record, this::refresh));
+            topArea.addView(pinBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
 
-            ImageView deleteBtn = cardIconAction(R.drawable.ic_delete, MUTED, "删除 " + titleText);
-            deleteBtn.setOnClickListener(v -> showDeleteRecordConfirm(record, this::refresh));
-            card.addView(deleteBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
+            // 细分隔线
+            View divider = new View(MainActivity.this);
+            divider.setBackgroundColor(0x2694A3B8);
+            LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(-1, Math.max(1, dp(0.6f)));
+            divLp.setMargins(dp(12), 0, dp(12), 0);
+            card.addView(divider, divLp);
+
+            // 下半区：带文字标签的清晰小操作栏（命名 · 桌面 · 分享码 · 删除）
+            LinearLayout footBar = new LinearLayout(MainActivity.this);
+            footBar.setOrientation(LinearLayout.HORIZONTAL);
+            footBar.setGravity(Gravity.CENTER_VERTICAL);
+            footBar.setPadding(dp(8), dp(6), dp(8), dp(7));
+            card.addView(footBar, new LinearLayout.LayoutParams(-1, -2));
+
+            View editAction = cardMiniAction("命名", R.drawable.ic_edit, ACCENT_LIGHT, "重命名 " + titleText);
+            editAction.setOnClickListener(v -> showRenameRecordDialog(record, this::refresh));
+            footBar.addView(editAction, new LinearLayout.LayoutParams(0, dp(32), 1f));
+
+            View shortcutAction = cardMiniAction("桌面", R.drawable.ic_shortcut, FG_2, "添加桌面图标 " + titleText);
+            shortcutAction.setOnClickListener(v -> pinRecordToHomeScreen(record));
+            footBar.addView(shortcutAction, new LinearLayout.LayoutParams(0, dp(32), 1f));
+
+            if (QrShareCard.isShareableCampusCode(record.rawCode())) {
+                View shareAction = cardMiniAction("分享码", R.drawable.ic_qr_share, 0xFF6EE7B7, "生成二维码分享 " + titleText);
+                shareAction.setOnClickListener(v -> showQrShareDialog(record));
+                footBar.addView(shareAction, new LinearLayout.LayoutParams(0, dp(32), 1f));
+            }
+
+            View deleteAction = cardMiniAction("删除", R.drawable.ic_delete, DANGER, "删除 " + titleText);
+            deleteAction.setOnClickListener(v -> showDeleteRecordConfirm(record, this::refresh));
+            footBar.addView(deleteAction, new LinearLayout.LayoutParams(0, dp(32), 1f));
 
             return card;
+        }
+
+        private LinearLayout cardMiniAction(String label, int iconRes, int tint, String desc) {
+            LinearLayout btn = new LinearLayout(MainActivity.this);
+            btn.setOrientation(LinearLayout.HORIZONTAL);
+            btn.setGravity(Gravity.CENTER);
+            btn.setClickable(true);
+            btn.setFocusable(true);
+            btn.setContentDescription(desc);
+            btn.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x3060A5FA),
+                null,
+                shape(Color.WHITE, 10, 0)));
+
+            ImageView iv = new ImageView(MainActivity.this);
+            iv.setImageResource(iconRes);
+            iv.setImageTintList(ColorStateList.valueOf(tint));
+            iv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(dp(14), dp(14));
+            iLp.rightMargin = dp(4);
+            btn.addView(iv, iLp);
+
+            TextView tv = text(label, 11.5f, tint);
+            tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            tv.setSingleLine(true);
+            tv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            btn.addView(tv);
+            return btn;
         }
 
         private ImageView cardIconAction(int iconRes, int tint, String desc) {
@@ -2367,6 +2912,8 @@ public final class MainActivity extends ComponentActivity {
 
     private void showRenameRecordDialog(ScanRecordStore.ScanRecord record, Runnable onChanged) {
         if (renameDialog != null) renameDialog.dismiss();
+        boolean standalone = recordsSheet == null;
+        if (standalone) paused = true;
 
         LinearLayout content = dialogContainer();
         int brandColor = categoryColor(record.category());
@@ -2451,13 +2998,19 @@ public final class MainActivity extends ComponentActivity {
         addAction(actions, save, 48);
         cancel.setOnClickListener(v -> dialog.dismiss());
         save.setOnClickListener(v -> {
-            recordStore.rename(record.id(), input.getText().toString());
+            ScanRecordStore.ScanRecord updated = recordStore.rename(record.id(), input.getText().toString());
+            if (updated != null) DeviceShortcutManager.updateShortcut(this, updated);
+            refreshRecordsUi(true);
             if (onChanged != null) onChanged.run();
             dialog.dismiss();
         });
 
         dialog.setOnDismissListener(ignored -> {
-            if (renameDialog == dialog) renameDialog = null;
+            if (renameDialog != dialog) return;
+            renameDialog = null;
+            if (standalone && recordsSheet == null && !returningFromTarget && !hasBlockingModal()) {
+                resumeScanning();
+            }
         });
         dialog.show();
         Window window = dialog.getWindow();
@@ -2535,7 +3088,9 @@ public final class MainActivity extends ComponentActivity {
         addAction(actions, confirm, 48);
         cancel.setOnClickListener(v -> dialog.dismiss());
         confirm.setOnClickListener(v -> {
-            recordStore.delete(record.id());
+            ScanRecordStore.ScanRecord removed = recordStore.deleteAndReturn(record.id());
+            if (removed != null) DeviceShortcutManager.disableShortcuts(this, List.of(removed));
+            refreshRecordsUi(true);
             if (onDeleted != null) onDeleted.run();
             setStatus("已删除记录", Tone.IDLE);
             dialog.dismiss();
@@ -2551,32 +3106,207 @@ public final class MainActivity extends ComponentActivity {
         LinearLayout content = dialogContainer();
         content.addView(dialogPill("确认操作", DANGER_BG, DANGER, DANGER_LINE));
 
-        TextView title = text("清空全部设备记录？", 20, FG);
+        TextView title = text("清空设备记录？", 20, FG);
         title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         title.setPadding(0, dp(10), 0, dp(4));
         content.addView(title);
-        addDialogText(content, "将删除本机保存的所有扫码记录和自定义设备名称，删除后无法恢复。", MUTED);
+        addDialogText(content, "将删除本机保存的扫码记录、置顶和自定义名称，删除后无法恢复。", MUTED);
 
         AlertDialog dialog = createStyledDialog(content, DANGER_LINE);
         clearRecordsDialog = dialog;
 
+        int nonCampus = recordStore.countNonCampus();
+        if (nonCampus > 0 && nonCampus < recordStore.count()) {
+            Button clearOther = secondaryButton("仅清除非校园记录（" + nonCampus + " 条）");
+            LinearLayout.LayoutParams coLp = new LinearLayout.LayoutParams(-1, dp(46));
+            coLp.topMargin = dp(4);
+            coLp.bottomMargin = dp(8);
+            content.addView(clearOther, coLp);
+            clearOther.setOnClickListener(v -> {
+                List<ScanRecordStore.ScanRecord> removed = recordStore.deleteNonCampus();
+                DeviceShortcutManager.disableShortcuts(this, removed);
+                refreshRecordsUi(true);
+                if (onCleared != null) onCleared.run();
+                setStatus("已清除 " + removed.size() + " 条非校园记录", Tone.IDLE);
+                dialog.dismiss();
+            });
+        }
+
         LinearLayout actions = new LinearLayout(this);
         LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(-1, -2);
-        actLp.topMargin = dp(6);
+        actLp.topMargin = dp(4);
         content.addView(actions, actLp);
         Button cancel = secondaryButton("取消");
-        Button confirm = dangerButton("确认清空");
+        Button confirm = dangerButton("确认清空全部");
         addAction(actions, cancel, 48);
         addAction(actions, confirm, 48);
         cancel.setOnClickListener(v -> dialog.dismiss());
         confirm.setOnClickListener(v -> {
-            recordStore.clearAll();
+            List<ScanRecordStore.ScanRecord> removed = recordStore.clearAllAndReturn();
+            DeviceShortcutManager.disableShortcuts(this, removed);
+            refreshRecordsUi(true);
             if (onCleared != null) onCleared.run();
             setStatus("已清空全部设备记录", Tone.IDLE);
             dialog.dismiss();
         });
         dialog.setOnDismissListener(ignored -> {
             if (clearRecordsDialog == dialog) clearRecordsDialog = null;
+        });
+        dialog.show();
+    }
+
+    private void showQrShareDialog(ScanRecordStore.ScanRecord record) {
+        if (record == null || !QrShareCard.isShareableCampusCode(record.rawCode())) return;
+        if (qrShareDialog != null) qrShareDialog.dismiss();
+
+        Bitmap card = QrShareCard.renderShareCard(
+            record.rawCode(), record.displayName(),
+            categoryName(record.category()), categoryColor(record.category()));
+        if (card == null) {
+            Toast.makeText(this, "当前设备码暂不支持生成分享图", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        LinearLayout content = dialogContainer();
+        content.addView(dialogPill("分享给室友", OK_SOFT, 0xFF6EE7B7, 0x5510B981));
+
+        TextView title = text(record.displayName(), 19, FG);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(10), 0, dp(4));
+        content.addView(title);
+        addDialogText(content, "室友可直接扫此二维码，或点下方按钮发到微信/QQ。", MUTED);
+
+        ImageView previewImg = new ImageView(this);
+        previewImg.setImageBitmap(card);
+        previewImg.setAdjustViewBounds(true);
+        previewImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        previewImg.setBackground(shape(Color.WHITE, 16, LINE_STRONG));
+        previewImg.setClipToOutline(true);
+        previewImg.setContentDescription(record.displayName() + " 分享二维码");
+        LinearLayout.LayoutParams imgLp = new LinearLayout.LayoutParams(-1, -2);
+        imgLp.bottomMargin = dp(14);
+        content.addView(previewImg, imgLp);
+
+        AlertDialog dialog = createStyledDialog(content, 0x6610B981);
+        qrShareDialog = dialog;
+
+        LinearLayout actions = new LinearLayout(this);
+        content.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+        Button close = secondaryButton("关闭");
+        Button share = primaryButton("分享图片");
+        addAction(actions, close, 48);
+        addAction(actions, share, 48);
+        close.setOnClickListener(v -> dialog.dismiss());
+        share.setOnClickListener(v -> {
+            share.setEnabled(false);
+            share.setText("生成中…");
+            Bitmap snapshot = card.copy(Bitmap.Config.ARGB_8888, false);
+            if (snapshot == null) {
+                share.setEnabled(true);
+                share.setText("分享图片");
+                Toast.makeText(this, "生成分享图片失败", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            photoExecutor.execute(() -> {
+                Uri shareUri = null;
+                try {
+                    File png = QrShareCard.writeSharePng(getApplicationContext(), snapshot);
+                    shareUri = QrShareCard.toShareUri(getApplicationContext(), png);
+                } catch (IOException | RuntimeException ignored) {
+                    // Handled on UI thread.
+                } finally {
+                    snapshot.recycle();
+                }
+                Uri readyUri = shareUri;
+                runOnUiThread(() -> {
+                    if (isDestroyed() || isFinishing() || qrShareDialog != dialog || !dialog.isShowing()) return;
+                    share.setEnabled(true);
+                    share.setText("分享图片");
+                    if (readyUri == null) {
+                        Toast.makeText(this, "生成分享图片失败，请重试", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    Intent send = new Intent(Intent.ACTION_SEND)
+                        .setType("image/png")
+                        .putExtra(Intent.EXTRA_STREAM, readyUri)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    try {
+                        startActivity(Intent.createChooser(send, "分享校园设备二维码"));
+                    } catch (ActivityNotFoundException | SecurityException ex) {
+                        Toast.makeText(this, "没有找到可分享的应用", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            });
+        });
+
+        dialog.setOnDismissListener(ignored -> {
+            previewImg.setImageDrawable(null);
+            card.recycle();
+            if (qrShareDialog == dialog) qrShareDialog = null;
+        });
+        dialog.show();
+    }
+
+    private void showFeedbackDialog() {
+        if (paused || hasBlockingModal()) return;
+        paused = true;
+
+        LinearLayout content = dialogContainer();
+        content.addView(dialogPill("反馈与适配", ACCENT_SOFT, ACCENT_LIGHT, 0x553B7CF6));
+
+        TextView title = text("反馈新设备码或建议", 20, FG);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setPadding(0, dp(10), 0, dp(4));
+        content.addView(title);
+        addDialogText(content, "在昌吉学院遇到暂未适配的设备码、识图异常，或想要更顺手的功能，可前往官网直接匿名留言（绝不自动上传任何二维码内容）。", MUTED);
+
+        String envInfo = "mj扫码器 v" + currentVersionName + " (" + currentVersionCode + ") · Android "
+            + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ") · " + Build.MANUFACTURER + " " + Build.MODEL;
+        TextView envBox = text(envInfo, 12, ACCENT_LIGHT);
+        envBox.setLineSpacing(dp(2), 1f);
+        envBox.setPadding(dp(12), dp(10), dp(12), dp(10));
+        envBox.setBackground(shape(SURFACE_WELL, 14, LINE));
+        LinearLayout.LayoutParams envLp = new LinearLayout.LayoutParams(-1, -2);
+        envLp.bottomMargin = dp(14);
+        content.addView(envBox, envLp);
+
+        AlertDialog dialog = createStyledDialog(content, LINE_STRONG);
+        feedbackDialog = dialog;
+
+        LinearLayout actions = new LinearLayout(this);
+        content.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+        Button copyEnv = secondaryButton("复制机型信息");
+        Button goWeb = primaryButton("去官网留言");
+        addAction(actions, copyEnv, 48);
+        addAction(actions, goWeb, 48);
+        copyEnv.setOnClickListener(v -> {
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(ClipData.newPlainText("mj扫码器设备信息", envInfo));
+                Toast.makeText(this, "已复制机型信息", Toast.LENGTH_SHORT).show();
+            }
+        });
+        goWeb.setOnClickListener(v -> {
+            if (launchBrowserUrl(FEEDBACK_URL)) {
+                setStatus("已打开官网反馈箱", Tone.ACCENT);
+                dialog.dismiss();
+            } else {
+                Toast.makeText(this, "未能打开浏览器，请访问 laodakebiao.top", Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        LinearLayout closeRow = new LinearLayout(this);
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(-1, -2);
+        closeLp.topMargin = dp(6);
+        content.addView(closeRow, closeLp);
+        Button close = tintedButton("关闭", Color.TRANSPARENT, MUTED, 0);
+        addAction(closeRow, close, 42);
+        close.setOnClickListener(v -> dialog.dismiss());
+
+        dialog.setOnDismissListener(ignored -> {
+            if (feedbackDialog != dialog) return;
+            feedbackDialog = null;
+            if (!returningFromTarget && !hasBlockingModal()) resumeScanning();
         });
         dialog.show();
     }
@@ -2784,6 +3514,12 @@ public final class MainActivity extends ComponentActivity {
         row.addView(button, p);
     }
 
+    private void addDockTile(LinearLayout row, View tile) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(60), 1);
+        p.setMargins(dp(3), dp(2), dp(3), dp(2));
+        row.addView(tile, p);
+    }
+
     private final class IconButton extends LinearLayout {
         private final ImageView icon;
         private final TextView label;
@@ -2849,18 +3585,18 @@ public final class MainActivity extends ComponentActivity {
             LinearLayout inner = new LinearLayout(getContext());
             inner.setOrientation(LinearLayout.VERTICAL);
             inner.setGravity(Gravity.CENTER);
-            inner.setPadding(dp(6), dp(8), dp(6), dp(8));
+            inner.setPadding(dp(4), dp(7), dp(4), dp(7));
             addView(inner, new FrameLayout.LayoutParams(-1, -1));
 
             icon = new ImageView(getContext());
             icon.setImageResource(iconRes);
             setIconTint(iconTint);
             icon.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(21), dp(21));
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(20), dp(20));
             iconLp.bottomMargin = dp(5);
             inner.addView(icon, iconLp);
 
-            label = text(value, 12, FG);
+            label = text(value, 11.5f, FG);
             label.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             label.setGravity(Gravity.CENTER);
             label.setSingleLine(true);
